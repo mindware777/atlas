@@ -1,6 +1,15 @@
 // Shared declarations. Must match the Rust structs in src/gpu_types.rs.
 #extension GL_EXT_nonuniform_qualifier : require
 
+const int MAX_LIGHTS = 16;
+
+struct Light {
+    vec4 pos_radius;       // camera-relative position, radius
+    vec4 color;
+    vec4 spot_dir;         // xyz direction, w: 1 = spot, -2 = point
+    vec4 spot_cos;         // x: cos inner, y: cos outer
+};
+
 struct Globals {
     mat4 view_proj;        // camera-relative: the camera sits at the origin
     mat4 inv_view_proj;
@@ -13,6 +22,8 @@ struct Globals {
     vec4 ambient_ground;
     vec4 fog;              // rgb: color, w: density
     vec4 params;           // x: time, y: exposure, z: shadow texel size, w: shadows on
+    vec4 shadow;           // x: shadow texel world size, y: depth bias, z: light count, w: fallback
+    Light lights[MAX_LIGHTS];
 };
 
 struct Instance {
@@ -20,15 +31,15 @@ struct Instance {
     vec4 row1;
     vec4 row2;
     vec4 tint;
-    uvec4 info;            // x: material
+    uvec4 info;            // x: material, y: flags (1 = ignore shadow map)
 };
 
 struct Material {
     vec4 color;
     uint texture;          // 0xFFFFFFFF = none
     uint flags;            // 1 = unlit
-    uint pad0;
-    uint pad1;
+    uint normal;
+    uint orm;
 };
 
 const uint NO_TEXTURE = 0xFFFFFFFFu;

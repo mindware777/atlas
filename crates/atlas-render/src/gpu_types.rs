@@ -16,6 +16,24 @@ pub struct GpuGlobals {
     pub ambient_ground: Vec4,
     pub fog: Vec4,
     pub params: Vec4,
+    /// x: world size of a shadow texel, y: depth bias, z: light count.
+    pub shadow: Vec4,
+    pub lights: [GpuLight; MAX_LIGHTS],
+}
+
+pub const MAX_LIGHTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct GpuLight {
+    /// xyz: camera-relative position, w: radius.
+    pub pos_radius: Vec4,
+    /// rgb: radiance.
+    pub color: Vec4,
+    /// xyz: spot direction, z: cos(outer); w <= -1 for point lights.
+    pub spot_dir: Vec4,
+    /// x: cos(inner), y: cos(outer).
+    pub spot_cos: Vec4,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,7 +50,8 @@ pub struct GpuMaterial {
     pub color: [f32; 4],
     pub texture: u32,
     pub flags: u32,
-    pub pad: [u32; 2],
+    pub normal: u32,
+    pub orm: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,7 +72,7 @@ pub struct PushConstants {
 }
 
 const _: () = {
-    assert!(size_of::<GpuGlobals>() == 320);
+    assert!(size_of::<GpuGlobals>() == 336 + MAX_LIGHTS * 64);
     assert!(size_of::<GpuInstance>() == 80);
     assert!(size_of::<GpuMaterial>() == 32);
     assert!(size_of::<UiVertex>() == 24);

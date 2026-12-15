@@ -1,9 +1,14 @@
-//! Hand-written FFI declarations for the OS libraries atlas talks to.
+//! The OS libraries atlas talks to.
+//!
+//! - Linux: hand-written FFI declarations. The libraries (libxcb, libvulkan,
+//!   libasound...) are the ones installed with the package manager and are
+//!   loaded at runtime with `dlopen`, so building needs no `-dev` packages.
+//! - Windows: Microsoft's `windows` crate, re-exported here so the crates
+//!   above use one version of it.
 //!
 //! Everything `unsafe` about talking to the operating system lives here, so
-//! the crates above only deal with safe wrappers. Shared libraries other than
-//! libc / kernel32 are loaded at runtime (`dlopen` / `LoadLibraryW`), which
-//! means building atlas never needs `-dev` packages or import libraries.
+//! the crates above only deal with safe wrappers. [`DynLib`] loads shared
+//! libraries at runtime on both (`dlopen` / `LoadLibraryW`).
 
 mod dynlib;
 pub use dynlib::DynLib;
@@ -12,7 +17,7 @@ pub use dynlib::DynLib;
 pub mod linux;
 
 #[cfg(windows)]
-pub mod windows;
+pub use windows;
 
 /// Declares a table of C functions resolved from a shared library at runtime.
 ///

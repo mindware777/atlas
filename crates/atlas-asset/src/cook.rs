@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use atlas_core::vfs::{Vfs, fnv1a64};
 use atlas_core::{info, warn};
 
 use crate::model::{Dependency, ModelData, read_dependencies};
@@ -23,12 +24,16 @@ pub struct ImportSettings {
     /// Treat glTF `baseColorFactor` as sRGB instead of linear. Some
     /// exporters (e.g. Kenney's) write display colors there.
     pub srgb_color_factors: bool,
+    /// Downscale textures (by halving) until neither side exceeds this.
+    /// 0 keeps the source size.
+    pub max_texture_size: u32,
 }
 
 impl ImportSettings {
-    fn fingerprint(&self) -> u64 {
+    /// Hash of every setting that changes the cooked result.
+    pub fn fingerprint(&self) -> u64 {
         // Bump the high part when the meaning of settings changes.
-        (1 << 32) | self.srgb_color_factors as u64
+        (2 << 48) | (self.max_texture_size as u64) << 8 | self.srgb_color_factors as u64
     }
 }
 
@@ -74,6 +79,64 @@ pub fn cook_dir(src: &Path, dst: &Path, settings: &ImportSettings) -> Result<Coo
 
 pub fn cook_model(src: &Path, out: &Path, settings: &ImportSettings) -> Result<(), String> {
     let mut model: ModelData = crate::gltf::import(src)?;
+    finish(&mut model, settings);
+    write_atomic(out, &model.to_bytes())
+}
+
+/// Model source extensions the importer understands.
+pub fn is_model_source(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(".glb") || p.ends_with(".gltf")
+}
+
+/// Loads a model from the virtual file system.
+///
+/// Cooked files (`.amdl`, e.g. pre-cooked into a shipped pack) load
+/// directly. Sources (`.glb`/`.gltf`, typical for mods) are cooked into
+/// `cache` on first use and reused while neither the file, the mount that
+/// provides it (another mod overriding it) nor the settings change.
+/// Returns the model and whether it had to be cooked.
+pub fn load_vfs(vfs: &Vfs, path: &str, cache: &Path, settings: &ImportSettings) -> Result<(ModelData, bool), String> {
+    let err = |e: String| format!("{path}: {e}");
+    if path.to_ascii_lowercase().ends_with(&format!(".{MODEL_EXT}")) {
+        let bytes = vfs.read(path).map_err(|e| err(e.to_string()))?;
+        return ModelData::from_bytes(&bytes).map(|m| (m, false)).map_err(err);
+    }
+    let Some(key) = atlas_core::vfs::normalize(path) else { return Err(err("invalid path".into())) };
+    let out = cache.join(format!("{:016x}.{MODEL_EXT}", fnv1a64(key.as_bytes())));
+
+    let stamp = |p: &str| -> u64 {
+        let origin = vfs.origin(p).unwrap_or("");
+        vfs.stamp(p).unwrap_or(0) ^ fnv1a64(origin.as_bytes())
+    };
+    let fresh = read_dependencies(&out).is_ok_and(|deps| {
+        deps.first().is_some_and(|d| d.path == format!("vfs:{key}"))
+            && deps.iter().all(|d| match d.path.strip_prefix("vfs:") {
+                Some(p) => stamp(p) == d.modified_ns,
+                None => d.path == SETTINGS_DEP && d.modified_ns == settings.fingerprint(),
+            })
+    });
+    if fresh && let Ok(m) = ModelData::load(&out) {
+        return Ok((m, false));
+    }
+
+    let bytes = vfs.read(path).map_err(|e| err(e.to_string()))?;
+    let dir = key.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+    let mut deps = vec![Dependency { path: format!("vfs:{key}"), modified_ns: stamp(&key) }];
+    let mut model = crate::gltf::import_with(&bytes, &mut |uri| {
+        let p = atlas_core::vfs::join(&dir, uri).ok_or_else(|| format!("`{uri}` leaves the virtual root"))?;
+        let data = vfs.read(&p).map_err(|e| e.to_string())?;
+        deps.push(Dependency { path: format!("vfs:{p}"), modified_ns: stamp(&p) });
+        Ok(data)
+    })
+    .map_err(err)?;
+    model.dependencies = deps;
+    finish(&mut model, settings);
+    write_atomic(&out, &model.to_bytes()).map_err(err)?;
+    Ok((model, true))
+}
+
+fn finish(model: &mut ModelData, settings: &ImportSettings) {
     if settings.srgb_color_factors {
         for m in &mut model.materials {
             for c in &mut m.base_color[..3] {
@@ -81,8 +144,16 @@ pub fn cook_model(src: &Path, out: &Path, settings: &ImportSettings) -> Result<(
             }
         }
     }
+    if settings.max_texture_size > 0 {
+        for t in &mut model.textures {
+            let rgba = std::mem::take(&mut t.rgba);
+            (t.rgba, t.width, t.height) = crate::image::fit(rgba, t.width, t.height, settings.max_texture_size, true);
+        }
+    }
     model.dependencies.push(Dependency { path: SETTINGS_DEP.into(), modified_ns: settings.fingerprint() });
-    let bytes = model.to_bytes();
+}
+
+fn write_atomic(out: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }

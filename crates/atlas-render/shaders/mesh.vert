@@ -12,6 +12,7 @@ layout(location = 1) out vec3 v_normal;
 layout(location = 2) out vec2 v_uv;
 layout(location = 3) out vec4 v_color;
 layout(location = 4) flat out uint v_material;
+layout(location = 5) flat out uint v_flags;
 
 void main() {
     Instance inst = instances[gl_InstanceIndex];
@@ -22,5 +23,6 @@ void main() {
     v_uv = a_uv;
     v_color = a_color * inst.tint;
     v_material = inst.info.x;
+    v_flags = inst.info.y;
     gl_Position = G.view_proj * vec4(world, 1.0);
 }

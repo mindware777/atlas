@@ -1,6 +1,6 @@
 //! Loaded models (GPU mesh handles + node hierarchy) and animation poses.
 
-use atlas_asset::{AnimationData, ChannelPath, Interpolation, NodeData};
+use atlas_asset::{AnimationData, ChannelPath, Interpolation, NodeData, SkinData, SkinVertex, Vertex};
 use atlas_core::math::{Mat4, Quat, Vec3};
 
 /// Index into the renderer's mesh table.
@@ -21,8 +21,17 @@ pub struct Model {
     pub animations: Vec<AnimationData>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
+    pub skins: Vec<SkinData>,
     /// Node world matrices in the bind pose.
     pub(crate) bind_world: Vec<Mat4>,
+    /// CPU copies of skinned meshes, indexed like `parts` (None = rigid).
+    pub(crate) skinned: Vec<Option<SkinnedSource>>,
+}
+
+pub(crate) struct SkinnedSource {
+    pub vertices: Vec<Vertex>,
+    pub skin: Vec<SkinVertex>,
+    pub indices: Vec<u32>,
 }
 
 impl Model {
@@ -32,6 +41,17 @@ impl Model {
 
     pub fn node(&self, name: &str) -> Option<usize> {
         self.nodes.iter().position(|n| n.name == name)
+    }
+
+    /// True if any mesh is deformed by a skin (draw it with
+    /// [`Renderer::draw_skinned`](crate::Renderer::draw_skinned)).
+    pub fn is_skinned(&self) -> bool {
+        self.skinned.iter().any(Option::is_some)
+    }
+
+    /// Bind-pose world matrix of a node (model space).
+    pub fn bind_world(&self, node: usize) -> Mat4 {
+        self.bind_world[node]
     }
 
     pub fn size(&self) -> Vec3 {

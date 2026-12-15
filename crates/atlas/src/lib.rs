@@ -4,6 +4,7 @@
 //! through this crate's re-exports.
 
 mod input;
+pub mod language;
 mod settings;
 
 use std::error::Error;
@@ -12,16 +13,22 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 pub use atlas_asset as asset;
+pub use atlas_audio as audio;
 pub use atlas_core as core;
 pub use atlas_core::math;
+pub use atlas_core::i18n;
+pub use atlas_mod as mods;
 pub use atlas_core::{debug, error, info, trace, warn};
 pub use atlas_physics as physics;
 pub use atlas_platform::{Event, Key, MouseButton};
+pub use atlas_net as net;
 pub use atlas_render as render;
+pub use atlas_sim as sim;
 pub use atlas_world as world;
 pub use input::Input;
 pub use settings::Settings;
 
+use atlas_audio::{Audio, AudioDesc};
 use atlas_core::jobs::JobPool;
 use atlas_gpu::{Gpu, GpuDesc};
 use atlas_platform::{Window, WindowDesc};
@@ -32,6 +39,11 @@ pub struct AppDesc<'a> {
     /// Short lowercase identifier (X11 WM_CLASS, Win32 class name).
     pub id: &'a str,
     pub settings_path: &'a Path,
+    /// The game's own language pack (`atlas::i18n` format), complete. Other
+    /// languages are packs in `<user data>/<id>/lang/`; the one named by the
+    /// `language` setting is layered on top at startup. `None`: no text
+    /// catalog.
+    pub base_language: Option<&'a str>,
 }
 
 pub trait Game: Sized {
@@ -44,8 +56,11 @@ pub trait Game: Sized {
 /// Engine services available to the game.
 pub struct Engine {
     settings: Settings,
+    settings_path: std::path::PathBuf,
+    app_id: String,
     input: Input,
     renderer: Renderer,
+    audio: Audio,
     jobs: JobPool,
     // After `renderer`: the surface must be destroyed before the window.
     window: Window,
@@ -76,6 +91,9 @@ impl Engine {
     }
     pub fn renderer(&mut self) -> &mut Renderer {
         &mut self.renderer
+    }
+    pub fn audio(&mut self) -> &mut Audio {
+        &mut self.audio
     }
     /// Background worker threads, shared by every engine system. Clone it
     /// to keep a handle.
@@ -109,6 +127,19 @@ impl Engine {
         let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         Ok(self.renderer.load_model(&data, &name)?)
     }
+    /// Writes settings for the next start (resolution, language, ... apply
+    /// after a restart; `settings()` keeps returning the running ones).
+    pub fn save_settings(&self, s: &Settings) -> std::io::Result<()> {
+        s.save(&self.settings_path)
+    }
+    /// Per-user writable directory of this game (saves, packs, caches).
+    pub fn data_dir(&self) -> Option<std::path::PathBuf> {
+        atlas_core::paths::user_data_dir(&self.app_id)
+    }
+    /// Where language packs are installed.
+    pub fn language_dir(&self) -> Option<std::path::PathBuf> {
+        self.data_dir().map(|d| d.join("lang"))
+    }
     /// Exit after the current frame.
     pub fn quit(&mut self) {
         self.quit = true;
@@ -131,6 +162,18 @@ fn run_inner<G: Game>(desc: &AppDesc<'_>) -> Result<(), Box<dyn Error>> {
     info!("{} starting (atlas {})", desc.title, env!("CARGO_PKG_VERSION"));
     let settings = Settings::load_or_create(desc.settings_path)?;
     info!("settings: {settings:?}");
+    let language_dir = atlas_core::paths::user_data_dir(desc.id).map(|d| d.join("lang"));
+    if let Some(text) = desc.base_language {
+        let base = i18n::Pack::parse(text).map_err(|e| format!("base language pack: {e}"))?;
+        let (catalog, problem) = i18n::Catalog::with_language(base, &settings.language, language_dir.as_deref());
+        if let Some(p) = problem {
+            warn!("language `{}` unavailable ({p}); using `{}`", settings.language, catalog.language());
+        }
+        if let Some(a) = catalog.active() {
+            info!("language {} ({}, v{}, {} texts)", a.language, a.name, a.version, a.len());
+        }
+        i18n::install(catalog);
+    }
 
     // Testing hook: exit by itself after N frames.
     let exit_after: Option<u64> = std::env::var("ATLAS_EXIT_AFTER_FRAMES").ok().and_then(|v| v.parse().ok());
@@ -142,10 +185,14 @@ fn run_inner<G: Game>(desc: &AppDesc<'_>) -> Result<(), Box<dyn Error>> {
         &RendererDesc { render_width: settings.render_width, render_height: settings.render_height, vsync: settings.vsync },
         window.size(),
     )?;
+    let audio = Audio::new(&AudioDesc { device: settings.audio_device.clone(), master_volume: settings.master_volume });
     let mut engine = Engine {
         settings,
+        settings_path: desc.settings_path.to_owned(),
+        app_id: desc.id.to_owned(),
         input: Input::new(),
         renderer,
+        audio,
         jobs: JobPool::new(0),
         window,
         focused: true,
@@ -195,6 +242,7 @@ fn run_inner<G: Game>(desc: &AppDesc<'_>) -> Result<(), Box<dyn Error>> {
         engine.renderer.begin_frame(dt)?;
         let t1 = Instant::now();
         game.update(&mut engine, dt);
+        engine.audio.update();
         if engine.quit {
             break;
         }

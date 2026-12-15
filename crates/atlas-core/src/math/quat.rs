@@ -57,6 +57,43 @@ impl Quat {
         Self::from_xyzw(v.x, v.y, v.z, v.w)
     }
 
+    /// Shortest rotation taking unit vector `from` onto unit vector `to`.
+    pub fn from_rotation_arc(from: Vec3, to: Vec3) -> Self {
+        let d = from.dot(to);
+        if d < -0.999_999 {
+            let axis = if from.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+            return Self::from_axis_angle(from.cross(axis).normalize_or_zero(), std::f32::consts::PI);
+        }
+        let c = from.cross(to);
+        Self::from_xyzw(c.x, c.y, c.z, 1.0 + d).normalize()
+    }
+
+    /// Rotation whose matrix has columns `x`, `y`, `z` (orthonormal).
+    pub fn from_basis(x: Vec3, y: Vec3, z: Vec3) -> Self {
+        let (m00, m01, m02) = (x.x, y.x, z.x);
+        let (m10, m11, m12) = (x.y, y.y, z.y);
+        let (m20, m21, m22) = (x.z, y.z, z.z);
+        let trace = m00 + m11 + m22;
+        let (qx, qy, qz, qw) = if trace > 0.0 {
+            let s = (trace + 1.0).sqrt() * 2.0;
+            ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+        } else if m00 > m11 && m00 > m22 {
+            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+            (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+        } else if m11 > m22 {
+            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+            ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+        } else {
+            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+            ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+        };
+        Self::from_xyzw(qx, qy, qz, qw).normalize()
+    }
+
+    pub fn dot(self, o: Self) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
+    }
+
     pub fn normalize(self) -> Self {
         let v = self.as_vec4().normalize_or_zero();
         if v == Vec4::ZERO { Self::IDENTITY } else { Self::from_vec4(v) }

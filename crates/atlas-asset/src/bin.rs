@@ -11,6 +11,9 @@ impl Writer {
     pub fn u8(&mut self, v: u8) {
         self.buf.push(v);
     }
+    pub fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
     pub fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -58,6 +61,9 @@ impl<'a> Reader<'a> {
     }
     pub fn u8(&mut self) -> ReadResult<u8> {
         Ok(self.take(1)?[0])
+    }
+    pub fn u16(&mut self) -> ReadResult<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
     pub fn u32(&mut self) -> ReadResult<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))

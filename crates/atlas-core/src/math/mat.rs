@@ -162,6 +162,17 @@ impl Mat4 {
     pub fn to_cols_array(&self) -> [f32; 16] {
         unsafe { std::mem::transmute(*self) }
     }
+
+    pub fn from_cols_array(a: &[f32; 16]) -> Self {
+        unsafe { std::mem::transmute(*a) }
+    }
+
+    /// Rotation part as a quaternion (columns are normalized first, so
+    /// scale is ignored; shear is not supported).
+    pub fn to_quat(&self) -> Quat {
+        let c = |i: usize| Vec3::new(self.cols[i].x, self.cols[i].y, self.cols[i].z).normalize_or_zero();
+        Quat::from_basis(c(0), c(1), c(2))
+    }
 }
 
 impl Mul for Mat4 {

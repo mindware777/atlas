@@ -6,6 +6,7 @@
 
 use crate::font;
 use crate::gpu_types::UiVertex;
+use crate::text::{FontId, FontSource, GlyphCache, LineMetrics};
 
 /// sRGB color with straight alpha.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,11 +34,59 @@ pub struct UiList {
     pub(crate) font_texture: u32,
     pub(crate) width: f32,
     pub(crate) height: f32,
+    pub(crate) glyphs: GlyphCache,
+    scratch: Vec<crate::text::Quad>,
 }
 
 impl UiList {
     pub(crate) fn new(width: f32, height: f32, font_texture: u32) -> Self {
-        Self { vertices: Vec::new(), font_texture, width, height }
+        Self { vertices: Vec::new(), font_texture, width, height, glyphs: GlyphCache::new(), scratch: Vec::new() }
+    }
+
+    /// The glyph atlas texture (for debugging views).
+    pub fn glyph_atlas(&self) -> crate::TextureId {
+        crate::TextureId(self.glyphs.texture)
+    }
+
+    /// Registers an app-provided font. Any number may be registered.
+    pub fn add_font(&mut self, font: Box<dyn FontSource>) -> FontId {
+        self.glyphs.add(font)
+    }
+
+    pub fn font_metrics(&self, font: FontId, px: f32) -> LineMetrics {
+        self.glyphs.metrics(font, px)
+    }
+
+    /// Draws text in an app font with the first line's top at `y`.
+    /// `\n` starts a new line. Returns the widest line's width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn font_text(&mut self, font: FontId, x: f32, y: f32, px: f32, color: Color, text: &str) -> f32 {
+        let mut quads = std::mem::take(&mut self.scratch);
+        quads.clear();
+        let w = self.glyphs.layout(font, px, x, y, text, &mut quads);
+        let tex = self.glyphs.texture;
+        for q in &quads {
+            self.quad(q.x, q.y, q.w, q.h, q.uv, color, tex);
+        }
+        self.scratch = quads;
+        w
+    }
+
+    /// Width of the widest line of `text` (rasterizes missing glyphs).
+    pub fn font_text_width(&mut self, font: FontId, px: f32, text: &str) -> f32 {
+        let mut quads = std::mem::take(&mut self.scratch);
+        quads.clear();
+        let w = self.glyphs.layout(font, px, 0.0, 0.0, text, &mut quads);
+        self.scratch = quads;
+        w
+    }
+
+    /// App-font text with a soft drop shadow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn font_text_shadowed(&mut self, font: FontId, x: f32, y: f32, px: f32, color: Color, text: &str) -> f32 {
+        let off = (px / 14.0).max(1.0);
+        self.font_text(font, x + off, y + off, px, Color::rgba(0, 0, 0, (color.0[3] as u32 * 3 / 4) as u8), text);
+        self.font_text(font, x, y, px, color, text)
     }
 
     /// Virtual canvas size (equals the render resolution).

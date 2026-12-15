@@ -3,6 +3,7 @@
 //!   atlas-cook [--srgb-factors] <assets-dir> <cooked-dir>
 //!                                          cook everything that changed
 //!   atlas-cook --info <file.amdl>          print a cooked model summary
+//!   atlas-cook --pack <dir> <out.apak>     pack a directory (game data or a mod)
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -21,6 +22,16 @@ fn main() -> ExitCode {
     });
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--info", file] => info(Path::new(file)),
+        ["--pack", src, out] => match atlas_core::vfs::write_pack(Path::new(src), Path::new(out)) {
+            Ok(s) => {
+                println!("packed {} files ({} KiB) into {out}", s.files, s.bytes / 1024);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         [src, dst] if !src.starts_with('-') => match cook::cook_dir(Path::new(src), Path::new(dst), &settings) {
             Ok(s) => {
                 println!("cooked {}, up to date {}, failed {}", s.cooked, s.up_to_date, s.failed.len());
@@ -32,7 +43,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: atlas-cook [--srgb-factors] <assets-dir> <cooked-dir>\n       atlas-cook --info <file.amdl>");
+            eprintln!("usage: atlas-cook [--srgb-factors] <assets-dir> <cooked-dir>\n       atlas-cook --info <file.amdl>\n       atlas-cook --pack <dir> <out.apak>");
             ExitCode::FAILURE
         }
     }

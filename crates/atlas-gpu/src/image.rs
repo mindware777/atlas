@@ -8,6 +8,8 @@ pub struct ImageDesc {
     pub extent: vk::Extent2D,
     pub usage: vk::ImageUsageFlags,
     pub aspect: vk::ImageAspectFlags,
+    /// Mip levels (0 is treated as 1).
+    pub mip_levels: u32,
 }
 
 /// A 2D device-local image with its own memory allocation and a default view.
@@ -29,7 +31,7 @@ impl Image {
             .image_type(vk::ImageType::TYPE_2D)
             .format(desc.format)
             .extent(vk::Extent3D { width: desc.extent.width, height: desc.extent.height, depth: 1 })
-            .mip_levels(1)
+            .mip_levels(desc.mip_levels.max(1))
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)

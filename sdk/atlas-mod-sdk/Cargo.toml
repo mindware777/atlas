@@ -1,0 +1,9 @@
+[package]
+name = "atlas-mod-sdk"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Write atlas engine mod scripts in Rust (wasm32-unknown-unknown)."
+
+# Guest-side crate: built for wasm32 by mods, not part of the engine workspace.
+[dependencies]

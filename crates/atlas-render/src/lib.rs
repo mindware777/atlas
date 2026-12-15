@@ -15,10 +15,15 @@
 //! World positions are f64; everything sent to the GPU is camera-relative.
 
 mod alloc;
+mod compute;
+pub use compute::ComputeId;
 mod environment;
 mod font;
 mod gpu_types;
 mod model;
+mod retarget;
+mod skin;
+mod text;
 mod ui;
 
 use std::collections::HashMap;
@@ -32,9 +37,12 @@ use atlas_gpu::{
 };
 
 use alloc::RangeAllocator;
-pub use environment::{Camera, Environment};
+pub use environment::{Camera, Environment, Light};
+pub use text::{FontId, FontSource, Glyph, LineMetrics};
 use gpu_types::*;
 pub use model::{MaterialId, MeshId, Model, Pose, Trs};
+pub use retarget::{Retarget, RootMotion};
+pub use skin::SkinnedInstance;
 pub use ui::{Color, UiList};
 
 pub const FRAMES_IN_FLIGHT: usize = 2;
@@ -42,9 +50,6 @@ pub const FRAMES_IN_FLIGHT: usize = 2;
 const SCENE_COLOR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const SHADOW_RES: u32 = 2048;
-/// Half-size in meters of the square shadow region around the camera.
-const SHADOW_HALF_EXTENT: f32 = 60.0;
-const SHADOW_DEPTH: f32 = 600.0;
 
 const MAX_TEXTURES: u32 = 1024;
 const MAX_MATERIALS: u32 = 4096;
@@ -100,11 +105,14 @@ pub struct DrawParams {
     /// Cull when the camera is closer than this to the mesh center. With
     /// `max_distance` on a detailed version, this switches LODs.
     pub min_distance: f32,
+    /// False: ignore the sun shadow map (always sunlit), e.g. scenery far
+    /// outside the shadow region.
+    pub receive_shadow: bool,
 }
 
 impl Default for DrawParams {
     fn default() -> Self {
-        Self { tint: [1.0; 4], cast_shadow: true, max_distance: 0.0, min_distance: 0.0 }
+        Self { tint: [1.0; 4], cast_shadow: true, max_distance: 0.0, min_distance: 0.0, receive_shadow: true }
     }
 }
 
@@ -167,6 +175,14 @@ struct MeshSlot {
 }
 
 #[derive(Clone, Copy)]
+struct TextureMeta {
+    image: vk::Image,
+    levels: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy)]
 struct DrawItem {
     mesh: MeshId,
     material: MaterialId,
@@ -186,7 +202,20 @@ struct Frame {
 
 struct PendingImage {
     image: vk::Image,
+    /// Total mip levels of the image.
+    levels: u32,
+    /// True for a brand-new image (contents undefined), false when
+    /// patching a region of one that shaders may be sampling.
+    fresh: bool,
+    regions: Vec<ImageRegion>,
+}
+
+#[derive(Clone, Copy)]
+struct ImageRegion {
     staging_offset: u64,
+    mip: u32,
+    x: u32,
+    y: u32,
     width: u32,
     height: u32,
 }
@@ -213,6 +242,7 @@ struct Shaders {
 }
 
 pub struct Renderer {
+    kernels: Vec<compute::Kernel>,
     frames: Vec<Frame>,
     frame_index: usize,
     frame_count: u64,
@@ -236,6 +266,7 @@ pub struct Renderer {
     sampler_linear_repeat: vk::Sampler,
     sampler_linear_clamp: vk::Sampler,
     sampler_nearest: vk::Sampler,
+    sampler_linear_clamp_nomip: vk::Sampler,
     sampler_shadow: vk::Sampler,
     shaders: Shaders,
     pipelines: Option<Pipelines>,
@@ -253,9 +284,11 @@ pub struct Renderer {
     material_buffer: Buffer,
     ui_buffer: Buffer,
     material_count: u32,
-    material_dedup: HashMap<[u32; 6], u32>,
+    material_dedup: HashMap<[u32; 8], u32>,
     textures: Vec<Image>,
+    texture_meta: Vec<TextureMeta>,
     texture_dedup: HashMap<u64, u32>,
+    lights: Vec<Light>,
 
     pending_buffer_copies: Vec<(vk::Buffer, vk::BufferCopy)>,
     pending_images: Vec<PendingImage>,
@@ -286,7 +319,7 @@ impl Renderer {
         // error, values created so far are dropped without GPU cleanup —
         // acceptable because a failure here aborts the game.
         let image = |extent, format, usage, aspect, name| {
-            Image::new_2d(&gpu, &ImageDesc { format, extent, usage, aspect }, name)
+            Image::new_2d(&gpu, &ImageDesc { format, extent, usage, aspect, mip_levels: 1 }, name)
         };
         let scene_color = image(
             render_extent,
@@ -338,7 +371,7 @@ impl Renderer {
             let mut info = vk::SamplerCreateInfo::default()
                 .mag_filter(filter)
                 .min_filter(filter)
-                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .mipmap_mode(if filter == vk::Filter::LINEAR { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
                 .address_mode_u(mode)
                 .address_mode_v(mode)
                 .address_mode_w(mode)
@@ -351,6 +384,8 @@ impl Renderer {
         let sampler_linear_repeat = sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::REPEAT, false)?;
         let sampler_linear_clamp = sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE, false)?;
         let sampler_nearest = sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, false)?;
+        // Same filtering as linear-clamp; a distinct handle marks textures without mips.
+        let sampler_linear_clamp_nomip = sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE, false)?;
         let sampler_shadow = sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE, true)?;
 
         // Descriptor set: bindless textures + storage buffers + render targets.
@@ -463,6 +498,7 @@ impl Renderer {
             sampler_linear_repeat,
             sampler_linear_clamp,
             sampler_nearest,
+            sampler_linear_clamp_nomip,
             sampler_shadow,
             shaders,
             pipelines: None,
@@ -480,7 +516,9 @@ impl Renderer {
             material_count: 0,
             material_dedup: HashMap::new(),
             textures: Vec::new(),
+            texture_meta: Vec::new(),
             texture_dedup: HashMap::new(),
+            lights: Vec::new(),
             pending_buffer_copies: Vec::new(),
             pending_images: Vec::new(),
             draws: Vec::new(),
@@ -489,6 +527,7 @@ impl Renderer {
             ui: UiList::new(render_extent.width as f32, render_extent.height as f32, 0),
             elapsed: 0.0,
             stats: FrameStats::default(),
+            kernels: Vec::new(),
             gpu,
         };
         for i in 0..FRAMES_IN_FLIGHT {
@@ -500,6 +539,9 @@ impl Renderer {
         // Texture 0: the built-in font, sampled with nearest filtering.
         let font = this.create_texture_with(font::ATLAS_W, font::ATLAS_H, &font::build_atlas(), "font", vk::Format::R8G8B8A8_UNORM, this.sampler_nearest)?;
         this.ui.font_texture = font.0;
+        // Glyph atlas for app-provided fonts (see `text`).
+        let glyphs = this.create_dynamic_texture(text::ATLAS_SIZE, text::ATLAS_SIZE, false, "glyph_atlas")?;
+        this.ui.glyphs.texture = glyphs.0;
 
         info!("renderer: internal resolution {}x{} (fixed)", render_extent.width, render_extent.height);
         Ok(this)
@@ -547,12 +589,27 @@ impl Renderer {
         self.create_texture_with(width, height, rgba, name, vk::Format::R8G8B8A8_SRGB, self.sampler_linear_repeat)
     }
 
+    /// Linear, repeat-wrapped RGBA8 data with linear mip generation.
+    pub fn create_data_texture(&mut self, width: u32, height: u32, rgba: &[u8], name: &str) -> Result<TextureId> {
+        self.create_texture_with(width, height, rgba, name, vk::Format::R8G8B8A8_UNORM, self.sampler_linear_repeat)
+    }
+
     pub fn create_material(&mut self, desc: &MaterialDesc) -> Result<MaterialId> {
+        self.material_with_maps(desc, None)
+    }
+
+    /// OpenGL tangent normal + occlusion/roughness/metallic, both linear, sharing the base UVs.
+    pub fn create_pbr_material(&mut self, desc: &MaterialDesc, normal: TextureId, orm: TextureId) -> Result<MaterialId> {
+        self.material_with_maps(desc, Some((normal, orm)))
+    }
+
+    fn material_with_maps(&mut self, desc: &MaterialDesc, maps: Option<(TextureId, TextureId)>) -> Result<MaterialId> {
         let gpu_mat = GpuMaterial {
             color: desc.color,
             texture: desc.texture.map_or(u32::MAX, |t| t.0),
             flags: if desc.unlit { MATERIAL_UNLIT } else { 0 },
-            pad: [0; 2],
+            normal: maps.map_or(u32::MAX, |(n, _)| n.0),
+            orm: maps.map_or(u32::MAX, |(_, o)| o.0),
         };
         let key = [
             gpu_mat.color[0].to_bits(),
@@ -561,6 +618,8 @@ impl Renderer {
             gpu_mat.color[3].to_bits(),
             gpu_mat.texture,
             gpu_mat.flags,
+            gpu_mat.normal,
+            gpu_mat.orm,
         ];
         if let Some(&id) = self.material_dedup.get(&key) {
             return Ok(MaterialId(id));
@@ -620,6 +679,25 @@ impl Renderer {
         Ok(MeshId(id))
     }
 
+    /// Rewrites all vertices of an existing mesh (same count). The caller
+    /// must not overwrite a range a frame in flight may still read.
+    pub(crate) fn update_mesh_vertices(&mut self, mesh: MeshId, vertices: &[Vertex]) -> Result<()> {
+        let Some(Some(slot)) = self.meshes.get(mesh.0 as usize) else { return Err(GpuError::Msg("update of a freed mesh".into())) };
+        if slot.vertex_count as usize != vertices.len() {
+            return Err(GpuError::Msg("vertex count mismatch".into()));
+        }
+        let vb = self.vertex_buffer.buffer;
+        let off = slot.first_vertex as u64 * size_of::<Vertex>() as u64;
+        self.upload_buffer(vb, off, as_bytes(vertices))
+    }
+
+    pub(crate) fn set_mesh_bounds(&mut self, mesh: MeshId, center: Vec3, radius: f32) {
+        if let Some(Some(slot)) = self.meshes.get_mut(mesh.0 as usize) {
+            slot.center = center;
+            slot.radius = radius;
+        }
+    }
+
     /// Frees a mesh once no frame in flight can still be drawing it.
     pub fn destroy_mesh(&mut self, mesh: MeshId) {
         self.pending_mesh_frees.push((self.frame_count + FRAMES_IN_FLIGHT as u64 + 1, mesh));
@@ -643,12 +721,16 @@ impl Renderer {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut parts = Vec::with_capacity(data.meshes.len());
+        let mut skinned = Vec::with_capacity(data.meshes.len());
         for m in &data.meshes {
             parts.push((self.create_mesh(&m.vertices, &m.indices)?, materials[m.material as usize]));
+            skinned.push((!m.skin.is_empty()).then(|| model::SkinnedSource { vertices: m.vertices.clone(), skin: m.skin.clone(), indices: m.indices.clone() }));
         }
         Ok(Model {
             name: name.to_owned(),
             parts,
+            skins: data.skins.clone(),
+            skinned,
             bind_world: Model::compute_bind_world(&data.nodes),
             nodes: data.nodes.clone(),
             animations: data.animations.clone(),
@@ -743,14 +825,27 @@ impl Renderer {
             }
         }
         self.draws.clear();
+        self.lights.clear();
         self.ui.vertices.clear();
         self.elapsed += dt;
         self.frame_begun = true;
         Ok(())
     }
 
+    /// Adds a point/spot light for this frame (cleared by `begin_frame`).
+    /// The 16 nearest to the camera are used.
+    pub fn add_light(&mut self, light: Light) {
+        self.lights.push(light);
+    }
+
     /// Records and submits the frame, then presents it.
     pub fn end_frame(&mut self) -> Result<()> {
+        // New glyphs rasterized during the frame.
+        let glyphs = std::mem::take(&mut self.ui.glyphs.pending);
+        let atlas = TextureId(self.ui.glyphs.texture);
+        for (x, y, w, h, rgba) in glyphs {
+            self.update_texture(atlas, x, y, w, h, &rgba)?;
+        }
         self.frame_begun = false;
         if self.swapchain_dirty {
             self.recreate_swapchain()?;
@@ -835,6 +930,9 @@ impl Renderer {
         if self.textures.len() as u32 >= MAX_TEXTURES {
             return Err(GpuError::Msg("too many textures".into()));
         }
+        // Mipmapped unless sampled with nearest filtering (pixel fonts).
+        let mipmapped = sampler != self.sampler_nearest && sampler != self.sampler_linear_clamp_nomip;
+        let levels = if mipmapped { atlas_asset::image::mip_count(width, height) } else { 1 };
         let image = Image::new_2d(
             &self.gpu,
             &ImageDesc {
@@ -842,13 +940,25 @@ impl Renderer {
                 extent: vk::Extent2D { width, height },
                 usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 aspect: vk::ImageAspectFlags::COLOR,
+                mip_levels: levels,
             },
             name,
         )?;
         let (img, view) = (image.image, image.view);
         let id = self.textures.len() as u32;
         self.textures.push(image);
-        self.upload_image(img, width, height, rgba)?;
+        let mut data = rgba.to_vec();
+        let mut regions = vec![(0, width, height)];
+        if mipmapped {
+            let srgb = format == vk::Format::R8G8B8A8_SRGB;
+            for (mip, (level, w, h)) in atlas_asset::image::mip_chain(rgba, width, height, srgb).into_iter().enumerate() {
+                regions.push((data.len(), w, h));
+                data.extend_from_slice(&level);
+                debug_assert!(mip + 1 < levels as usize);
+            }
+        }
+        self.upload_image(img, levels, true, &data, &regions, (0, 0))?;
+        self.texture_meta.push(TextureMeta { image: img, levels, width, height });
 
         let info = [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
         let write = vk::WriteDescriptorSet::default()
@@ -883,6 +993,11 @@ impl Renderer {
             self.pending_buffer_copies.push((dst, vk::BufferCopy { src_offset, dst_offset, size: bytes.len() as u64 }));
             return Ok(());
         }
+        self.flush_uploads()?;
+        if let Some(src_offset) = self.stage(bytes) {
+            self.pending_buffer_copies.push((dst, vk::BufferCopy { src_offset, dst_offset, size: bytes.len() as u64 }));
+            return Ok(());
+        }
         // Too big or outside a frame: blocking upload through a temporary buffer.
         let mut tmp = Buffer::new(&self.gpu, bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, MemoryKind::Upload, "upload_tmp")?;
         tmp.write(0, bytes);
@@ -894,57 +1009,118 @@ impl Renderer {
         r
     }
 
-    fn upload_image(&mut self, image: vk::Image, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-        if let Some(staging_offset) = self.stage(rgba) {
-            self.pending_images.push(PendingImage { image, staging_offset, width, height });
+    /// Uploads `data`, which holds consecutive mip levels described by
+    /// `(byte offset, width, height)`, level i going to mip i at `origin`.
+    fn upload_image(&mut self, image: vk::Image, levels: u32, fresh: bool, data: &[u8], regions: &[(usize, u32, u32)], origin: (u32, u32)) -> Result<()> {
+        let make = |base: u64| -> Vec<ImageRegion> {
+            regions
+                .iter()
+                .enumerate()
+                .map(|(mip, &(off, w, h))| ImageRegion { staging_offset: base + off as u64, mip: mip as u32, x: origin.0, y: origin.1, width: w, height: h })
+                .collect()
+        };
+        if let Some(base) = self.stage(data) {
+            self.pending_images.push(PendingImage { image, levels, fresh, regions: make(base) });
             return Ok(());
         }
-        let mut tmp = Buffer::new(&self.gpu, rgba.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, MemoryKind::Upload, "upload_tmp")?;
-        tmp.write(0, rgba);
+        self.flush_uploads()?;
+        if let Some(base) = self.stage(data) {
+            self.pending_images.push(PendingImage { image, levels, fresh, regions: make(base) });
+            return Ok(());
+        }
+        let mut tmp = Buffer::new(&self.gpu, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, MemoryKind::Upload, "upload_tmp")?;
+        tmp.write(0, data);
         let dev = self.gpu.device().clone();
-        let r = self.gpu.immediate_submit(|cmd| record_image_upload(&dev, cmd, tmp.buffer, &PendingImage { image, staging_offset: 0, width, height }));
+        let p = PendingImage { image, levels, fresh, regions: make(0) };
+        let r = self.gpu.immediate_submit(|cmd| record_image_upload(&dev, cmd, tmp.buffer, &p));
         unsafe { tmp.destroy(&self.gpu) };
         r
+    }
+
+    /// Overwrites a rectangle of mip 0 of an existing texture (its other
+    /// mips, if any, are left as they were). Frames in flight that sample
+    /// the texture are synchronized with.
+    pub fn update_texture(&mut self, texture: TextureId, x: u32, y: u32, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+        let Some(meta) = self.texture_meta.get(texture.0 as usize).copied() else {
+            return Err(GpuError::Msg("update_texture: unknown texture".into()));
+        };
+        if x + width > meta.width || y + height > meta.height || rgba.len() != (width * height * 4) as usize {
+            return Err(GpuError::Msg("update_texture: region out of bounds".into()));
+        }
+        self.upload_image(meta.image, meta.levels, false, rgba, &[(0, width, height)], (x, y))
+    }
+
+    /// Creates a texture without mipmaps meant to be patched with
+    /// [`Renderer::update_texture`] (glyph atlases, minimaps...).
+    /// `srgb` selects sRGB color; otherwise texels are linear (UNORM).
+    pub fn create_dynamic_texture(&mut self, width: u32, height: u32, srgb: bool, name: &str) -> Result<TextureId> {
+        // Unique contents so deduplication never merges two dynamic textures.
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let tag = self.textures.len() as u32;
+        rgba[..4].copy_from_slice(&tag.to_le_bytes());
+        let format = if srgb { vk::Format::R8G8B8A8_SRGB } else { vk::Format::R8G8B8A8_UNORM };
+        let sampler = self.sampler_linear_clamp_nomip;
+        let id = self.create_texture_with(width, height, &rgba, name, format, sampler)?;
+        rgba[..4].fill(0);
+        self.update_texture(id, 0, 0, 1, 1, &rgba[..4])?;
+        Ok(id)
     }
 
     fn record_uploads(&mut self, cmd: vk::CommandBuffer) {
         if self.pending_buffer_copies.is_empty() && self.pending_images.is_empty() {
             return;
         }
-        let dev = self.gpu.device();
+        let copies = std::mem::take(&mut self.pending_buffer_copies);
+        let images = std::mem::take(&mut self.pending_images);
         let staging = self.frames[self.frame_index].staging.buffer;
-        unsafe {
-            for (dst, region) in self.pending_buffer_copies.drain(..) {
-                dev.cmd_copy_buffer(cmd, staging, dst, &[region]);
-            }
-            let barrier = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_INPUT)
-                .dst_access_mask(vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::INDEX_READ)];
-            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&barrier));
+        record_staged(self.gpu.device(), cmd, staging, &copies, &images);
+    }
+
+    /// Submits the uploads staged so far and waits for them. Called before
+    /// a blocking upload so that later writes never land before earlier
+    /// staged ones (which would then overwrite them).
+    fn flush_uploads(&mut self) -> Result<()> {
+        if self.pending_buffer_copies.is_empty() && self.pending_images.is_empty() {
+            return Ok(());
         }
-        for p in self.pending_images.drain(..) {
-            record_image_upload(dev, cmd, staging, &p);
-        }
+        let copies = std::mem::take(&mut self.pending_buffer_copies);
+        let images = std::mem::take(&mut self.pending_images);
+        let staging = self.frames[self.frame_index].staging.buffer;
+        let dev = self.gpu.device().clone();
+        self.gpu.immediate_submit(|cmd| record_staged(&dev, cmd, staging, &copies, &images))?;
+        self.frames[self.frame_index].staging_used = 0;
+        Ok(())
     }
 
     // ------------------------------------------------------------------
     // Frame building
     // ------------------------------------------------------------------
 
+    fn shadow_extent(&self) -> f32 {
+        self.environment.shadow_extent.max(1.0)
+    }
+
+    fn shadow_depth(&self) -> f32 {
+        (self.shadow_extent() * 10.0).max(40.0)
+    }
+
     fn light_view_proj(&self) -> Mat4 {
         let cam = self.camera.position;
+        let shadow_half_extent = self.shadow_extent();
+        let shadow_depth = self.shadow_depth();
         let f = (-self.environment.sun_dir).normalize_or_zero();
         let up = if f.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let s = f.cross(up).normalize_or_zero();
         let u = s.cross(f);
         // Center the cascade a bit ahead of the camera.
         let fwd = Vec3::new(self.camera.forward.x, 0.0, self.camera.forward.z).normalize_or_zero();
-        let center = fwd * (SHADOW_HALF_EXTENT * 0.4);
+        let center = match self.environment.shadow_center {
+            Some(c) => c - cam,
+            None => fwd * (shadow_half_extent * 0.4),
+        };
         // Snap to whole shadow texels in world space so shadows don't shimmer
         // as the camera moves (done in f64: world coordinates are large).
-        let texel = (2.0 * SHADOW_HALF_EXTENT / SHADOW_RES as f32) as f64;
+        let texel = (2.0 * shadow_half_extent / SHADOW_RES as f32) as f64;
         let world = |v: Vec3| (v.x as f64, v.y as f64, v.z as f64);
         let (sx, sy, sz) = world(s);
         let (ux, uy, uz) = world(u);
@@ -953,10 +1129,10 @@ impl Renderer {
         let du = cx * ux + cy * uy + cz * uz;
         let snap = |v: f64| (v / texel).round() * texel - v;
         let center = center + s * snap(ds) as f32 + u * snap(du) as f32;
-        let eye = center - f * (SHADOW_DEPTH * 0.5);
+        let eye = center - f * (shadow_depth * 0.5);
         let view = Mat4::look_to_rh(eye, f, up);
-        let h = SHADOW_HALF_EXTENT;
-        Mat4::orthographic_rh(-h, h, -h, h, 0.0, SHADOW_DEPTH) * view
+        let h = shadow_half_extent;
+        Mat4::orthographic_rh(-h, h, -h, h, 0.0, shadow_depth) * view
     }
 
     fn camera_view_proj(&self) -> Mat4 {
@@ -981,7 +1157,30 @@ impl Renderer {
             ambient_ground: e.ambient_ground.extend(0.0),
             fog: e.fog_color.extend(e.fog_density),
             params: Vec4::new(self.elapsed, e.exposure, 1.0 / SHADOW_RES as f32, if e.shadows { 1.0 } else { 0.0 }),
+            shadow: Vec4::new(2.0 * self.shadow_extent() / SHADOW_RES as f32, 0.015 / self.shadow_depth(), 0.0, e.shadow_fallback),
+            lights: [GpuLight::default(); MAX_LIGHTS],
         };
+        let mut g = g;
+        // Nearest lights first.
+        let cam = self.camera.position;
+        let mut lights: Vec<(f32, &Light)> = self.lights.iter().map(|l| (((l.position - cam).length() - l.radius).max(0.0), l)).collect();
+        lights.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut n = 0;
+        for (_, l) in lights.into_iter().take(MAX_LIGHTS) {
+            let rel = l.position - cam;
+            let (dir, ci, co, kind) = match l.spot {
+                Some((d, inner, outer)) => (d.normalize_or_zero(), inner.cos(), outer.cos(), 1.0),
+                None => (Vec3::ZERO, 0.0, 0.0, -2.0),
+            };
+            g.lights[n] = GpuLight {
+                pos_radius: rel.extend(l.radius),
+                color: l.color.extend(0.0),
+                spot_dir: dir.extend(kind),
+                spot_cos: Vec4::new(ci, co, 0.0, 0.0),
+            };
+            n += 1;
+        }
+        g.shadow.z = n as f32;
         self.globals_buffer.write(self.frame_index as u64 * size_of::<GpuGlobals>() as u64, &[g]);
     }
 
@@ -1034,7 +1233,7 @@ impl Renderer {
                     instances.push(GpuInstance {
                         rows: [t.cols[0], t.cols[1], t.cols[2]],
                         tint: Vec4::new(d.params.tint[0], d.params.tint[1], d.params.tint[2], d.params.tint[3]),
-                        info: [d.material.0, 0, 0, 0],
+                        info: [d.material.0, !d.params.receive_shadow as u32, 0, 0],
                     });
                     i += 1;
                 }
@@ -1418,6 +1617,7 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.gpu.wait_idle();
+        for mut k in self.kernels.drain(..) { k.destroy(&self.gpu); }
         self.destroy_pipelines();
         let gpu = &self.gpu;
         let dev = gpu.device();
@@ -1447,7 +1647,7 @@ impl Drop for Renderer {
             dev.destroy_descriptor_pool(self.descriptor_pool, None);
             dev.destroy_pipeline_layout(self.pipeline_layout, None);
             dev.destroy_descriptor_set_layout(self.set_layout, None);
-            for s in [self.sampler_linear_repeat, self.sampler_linear_clamp, self.sampler_nearest, self.sampler_shadow] {
+            for s in [self.sampler_linear_repeat, self.sampler_linear_clamp, self.sampler_nearest, self.sampler_linear_clamp_nomip, self.sampler_shadow] {
                 dev.destroy_sampler(s, None);
             }
             self.scene_color.destroy(gpu);
@@ -1474,26 +1674,54 @@ fn is_srgb(f: vk::Format) -> bool {
     matches!(f, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32)
 }
 
+fn record_staged(dev: &ash::Device, cmd: vk::CommandBuffer, staging: vk::Buffer, copies: &[(vk::Buffer, vk::BufferCopy)], images: &[PendingImage]) {
+    unsafe {
+        for (dst, region) in copies {
+            dev.cmd_copy_buffer(cmd, staging, *dst, std::slice::from_ref(region));
+        }
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_INPUT)
+            .dst_access_mask(vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::INDEX_READ)];
+        dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&barrier));
+    }
+    for p in images {
+        record_image_upload(dev, cmd, staging, p);
+    }
+}
+
 fn record_image_upload(dev: &ash::Device, cmd: vk::CommandBuffer, staging: vk::Buffer, p: &PendingImage) {
     let range = subresource_range(vk::ImageAspectFlags::COLOR);
+    let (old, src) = if p.fresh {
+        (vk::ImageLayout::UNDEFINED, (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE))
+    } else {
+        // Earlier submissions may still sample it: wait for their shaders.
+        (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::NONE))
+    };
     image_barrier(
         dev,
         cmd,
         p.image,
         range,
-        (vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
-        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+        (old, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+        src,
         (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
     );
-    let region = vk::BufferImageCopy {
-        buffer_offset: p.staging_offset,
-        buffer_row_length: 0,
-        buffer_image_height: 0,
-        image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-        image_offset: vk::Offset3D::default(),
-        image_extent: vk::Extent3D { width: p.width, height: p.height, depth: 1 },
-    };
-    unsafe { dev.cmd_copy_buffer_to_image(cmd, staging, p.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]) };
+    let regions: Vec<vk::BufferImageCopy> = p
+        .regions
+        .iter()
+        .map(|r| vk::BufferImageCopy {
+            buffer_offset: r.staging_offset,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: r.mip, base_array_layer: 0, layer_count: 1 },
+            image_offset: vk::Offset3D { x: r.x as i32, y: r.y as i32, z: 0 },
+            image_extent: vk::Extent3D { width: r.width, height: r.height, depth: 1 },
+        })
+        .collect();
+    let _ = p.levels;
+    unsafe { dev.cmd_copy_buffer_to_image(cmd, staging, p.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
     image_barrier(
         dev,
         cmd,

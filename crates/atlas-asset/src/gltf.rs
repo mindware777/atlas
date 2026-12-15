@@ -1,29 +1,44 @@
 //! glTF 2.0 importer (`.glb` and `.gltf`) → [`ModelData`].
 //!
 //! Supported: triangle primitives, POSITION/NORMAL/TEXCOORD_0/COLOR_0,
-//! base color factor + texture (PNG), KHR_materials_unlit, node TRS or
-//! matrix transforms, TRS animations (STEP/LINEAR; CUBICSPLINE is reduced
-//! to linear). Not supported yet: skins, morph targets, sparse accessors.
+//! JOINTS_0/WEIGHTS_0 skins, base color factor + texture (PNG or baseline
+//! JPEG), KHR_materials_unlit, node TRS or matrix transforms, TRS
+//! animations (STEP/LINEAR; CUBICSPLINE is reduced to linear).
+//! Not supported yet: morph targets, sparse accessors.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use atlas_core::math::{Mat4, Quat, Vec3, Vec4};
 use atlas_core::warn;
 
 use crate::json::Json;
 use crate::model::*;
-use crate::png;
+use crate::{jpeg, png};
 
+/// Imports a file from disk. External buffers and images are read relative
+/// to it and recorded (with modification times) as dependencies.
 pub fn import(path: &Path) -> Result<ModelData, String> {
     let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut deps = vec![dependency(path)?];
+    let mut model = import_with(&file, &mut |uri| {
+        let p = base_dir.join(uri);
+        deps.push(dependency(&p)?);
+        std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+    })?;
+    model.dependencies = deps;
+    Ok(model)
+}
 
+/// Imports glTF/GLB bytes. `load` resolves a relative URI (already
+/// percent-decoded, `/`-separated, relative to the file) to its bytes —
+/// from disk, a virtual file system, a pack... Dependencies are left empty.
+pub fn import_with(file: &[u8], load: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<ModelData, String> {
     let (json_text, glb_bin) = if file.starts_with(b"glTF") {
-        parse_glb(&file)?
+        parse_glb(file)?
     } else {
-        (std::str::from_utf8(&file).map_err(|_| "glTF JSON is not UTF-8")?, None)
+        (std::str::from_utf8(file).map_err(|_| "glTF JSON is not UTF-8")?, None)
     };
     let json = Json::parse(json_text).map_err(|e| e.to_string())?;
     let version = json.get("asset").get("version").as_str().unwrap_or("");
@@ -39,20 +54,14 @@ pub fn import(path: &Path) -> Result<ModelData, String> {
                 let (_, b64) = uri.split_once(";base64,").ok_or("unsupported data URI")?;
                 base64_decode(b64)?
             }
-            Some(uri) => {
-                let p = base_dir.join(uri_to_path(uri));
-                deps.push(dependency(&p)?);
-                std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?
-            }
+            Some(uri) => load(&decode_uri(uri))?,
         };
         buffers.push(data);
     }
 
-    let mut imp = Importer { json: &json, buffers, base_dir, deps, model: ModelData::default(), image_map: HashMap::new() };
+    let mut imp = Importer { json: &json, buffers, load, model: ModelData::default(), image_map: HashMap::new() };
     imp.import()?;
-    let mut model = imp.model;
-    model.dependencies = imp.deps;
-    Ok(model)
+    Ok(imp.model)
 }
 
 fn parse_glb(file: &[u8]) -> Result<(&str, Option<&[u8]>), String> {
@@ -90,7 +99,7 @@ fn dependency(path: &Path) -> Result<Dependency, String> {
 }
 
 /// Decodes `%XX` escapes in relative URIs.
-fn uri_to_path(uri: &str) -> PathBuf {
+fn decode_uri(uri: &str) -> String {
     let b = uri.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -105,7 +114,7 @@ fn uri_to_path(uri: &str) -> PathBuf {
         out.push(b[i]);
         i += 1;
     }
-    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
@@ -138,8 +147,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 struct Importer<'a> {
     json: &'a Json,
     buffers: Vec<Vec<u8>>,
-    base_dir: PathBuf,
-    deps: Vec<Dependency>,
+    load: &'a mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     model: ModelData,
     /// glTF image index → our texture index.
     image_map: HashMap<usize, u32>,
@@ -223,10 +231,56 @@ impl Importer<'_> {
                 rotation,
                 scale,
                 meshes,
+                // glTF skin index for now; remapped below.
+                skin: n.get("skin").as_usize().map(|s| s as u32),
             });
             for c in n.get("children").as_array().iter().rev() {
                 if let Some(c) = c.as_usize() {
                     stack.push((c, Some(idx)));
+                }
+            }
+        }
+
+        // Skins: joints become our node indices.
+        let mut skin_map: HashMap<u32, u32> = HashMap::new();
+        for (si, skin) in json.get("skins").as_array().iter().enumerate() {
+            let mut joints = Vec::new();
+            for j in skin.get("joints").as_array() {
+                let gi = j.as_usize().ok_or(format!("skin {si}: bad joint"))?;
+                joints.push(*node_map.get(&gi).ok_or(format!("skin {si}: joint node {gi} is not in the scene"))?);
+            }
+            let inverse_bind = match skin.get("inverseBindMatrices").as_usize() {
+                Some(a) => {
+                    let (m, c) = self.accessor_f32(a)?;
+                    if c != 16 || m.len() / 16 != joints.len() {
+                        return Err(format!("skin {si}: inverseBindMatrices mismatch"));
+                    }
+                    m.as_chunks::<16>().0.iter().map(Mat4::from_cols_array).collect()
+                }
+                None => vec![Mat4::IDENTITY; joints.len()],
+            };
+            skin_map.insert(si as u32, self.model.skins.len() as u32);
+            let name = skin.get("name").as_str().unwrap_or("").to_owned();
+            self.model.skins.push(SkinData { name, joints, inverse_bind });
+        }
+        for n in &mut self.model.nodes {
+            n.skin = n.skin.and_then(|s| skin_map.get(&s).copied());
+        }
+        // Meshes skinned through a node that has no skin lose their weights.
+        let mut used_skin: Vec<Option<u32>> = vec![None; self.model.meshes.len()];
+        for n in &self.model.nodes {
+            for &m in &n.meshes {
+                used_skin[m as usize] = n.skin;
+            }
+        }
+        for (m, s) in self.model.meshes.iter_mut().zip(&used_skin) {
+            match s {
+                None => m.skin.clear(),
+                Some(s) => {
+                    let count = self.model.skins[*s as usize].joints.len() as u16;
+                    if m.skin.iter().any(|v| v.joints.iter().any(|&j| j >= count)) {
+                        return Err("skin joint index out of range".into());
+                    }
                 }
             }
         }
@@ -260,7 +314,7 @@ impl Importer<'_> {
                     .collect();
                 if interp == "CUBICSPLINE" {
                     // (in-tangent, value, out-tangent) triples: keep the value.
-                    values = values.chunks_exact(3).map(|t| t[1]).collect();
+                    values = values.as_chunks::<3>().0.iter().map(|t| t[1]).collect();
                 }
                 if values.len() != times.len() || times.is_empty() {
                     return Err(format!("animation {name}: keyframe count mismatch"));
@@ -282,6 +336,9 @@ impl Importer<'_> {
             };
             for &mi in &n.meshes {
                 let m = &self.model.meshes[mi as usize];
+                if !m.skin.is_empty() {
+                    continue;
+                }
                 for corner in 0..8 {
                     let c = Vec3::new(
                         if corner & 1 == 0 { m.bounds_min.x } else { m.bounds_max.x },
@@ -294,6 +351,25 @@ impl Importer<'_> {
                 }
             }
             world.push(w);
+        }
+        for n in &self.model.nodes {
+            let Some(si) = n.skin else { continue };
+            let skin = &self.model.skins[si as usize];
+            let mats: Vec<Mat4> = skin.joints.iter().zip(&skin.inverse_bind).map(|(&j, ib)| world[j as usize] * *ib).collect();
+            for &mi in &n.meshes {
+                let m = &self.model.meshes[mi as usize];
+                for (v, sv) in m.vertices.iter().zip(&m.skin) {
+                    let p = Vec3::from_slice(&v.position);
+                    let mut q = Vec3::ZERO;
+                    for k in 0..4 {
+                        if sv.weights[k] > 0.0 {
+                            q += mats[sv.joints[k] as usize].transform_point3(p) * sv.weights[k];
+                        }
+                    }
+                    bmin = bmin.min(q);
+                    bmax = bmax.max(q);
+                }
+            }
         }
         if bmin.x > bmax.x {
             (bmin, bmax) = (Vec3::ZERO, Vec3::ZERO);
@@ -313,15 +389,14 @@ impl Importer<'_> {
                 let (_, b64) = uri.split_once(";base64,").ok_or("unsupported image data URI")?;
                 (base64_decode(b64)?, format!("image{img}"))
             } else {
-                let p = self.base_dir.join(uri_to_path(uri));
-                self.deps.push(dependency(&p)?);
-                (std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?, uri.to_owned())
+                ((self.load)(&decode_uri(uri))?, uri.to_owned())
             }
         } else {
             let view = j.get("bufferView").as_usize().ok_or(format!("image {img} has neither uri nor bufferView"))?;
             (self.buffer_view(view)?.0.to_vec(), j.get("name").as_str().map_or_else(|| format!("image{img}"), str::to_owned))
         };
-        let decoded = png::decode(&bytes).map_err(|e| format!("image {name}: {e} (only PNG is supported)"))?;
+        let decoded = if bytes.starts_with(&[0xFF, 0xD8]) { jpeg::decode(&bytes) } else { png::decode(&bytes) }
+            .map_err(|e| format!("image {name}: {e} (PNG and baseline JPEG are supported)"))?;
         let idx = self.model.textures.len() as u32;
         self.model.textures.push(TextureData { name, width: decoded.width, height: decoded.height, rgba: decoded.rgba });
         self.image_map.insert(img, idx);
@@ -449,6 +524,31 @@ impl Importer<'_> {
         let normals = read("NORMAL", 3)?;
         let uvs = read("TEXCOORD_0", 2)?;
         let colors = read("COLOR_0", 3)?;
+        let joints = read("JOINTS_0", 4)?;
+        let weights = read("WEIGHTS_0", 4)?;
+        let skin: Vec<SkinVertex> = match (&joints, &weights) {
+            (Some((j, _)), Some((w, _))) => (0..n)
+                .map(|i| {
+                    let mut sv = SkinVertex::default();
+                    let mut sum = 0.0;
+                    for k in 0..4 {
+                        let wk = w[i * 4 + k].max(0.0);
+                        sv.joints[k] = if wk > 0.0 { j[i * 4 + k] as u16 } else { 0 };
+                        sv.weights[k] = wk;
+                        sum += wk;
+                    }
+                    if sum > 0.0 {
+                        for wk in &mut sv.weights {
+                            *wk /= sum;
+                        }
+                    } else {
+                        sv.weights[0] = 1.0;
+                    }
+                    sv
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
 
         let mut vertices: Vec<Vertex> = (0..n)
             .map(|i| {
@@ -510,7 +610,7 @@ impl Importer<'_> {
             Some(m) => return Err(format!("material {m} out of range")),
             None => default_material,
         };
-        Ok(MeshData { vertices, indices, material, bounds_min: bmin, bounds_max: bmax })
+        Ok(MeshData { vertices, indices, material, bounds_min: bmin, bounds_max: bmax, skin })
     }
 }
 

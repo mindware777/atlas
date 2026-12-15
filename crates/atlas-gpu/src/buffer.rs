@@ -66,6 +66,15 @@ impl Buffer {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), self.mapped.add(offset as usize), bytes as usize) };
     }
 
+    /// Read a prefix of a persistently mapped coherent allocation.
+    /// # Safety
+    /// All bytes in the prefix must be initialized and visible to the host.
+    /// All GPU writes must have completed and no writer may overlap the copy.
+    pub unsafe fn read_f32(&self, out: &mut [f32]) {
+        assert!(!self.mapped.is_null() && std::mem::size_of_val(out) as u64 <= self.size);
+        unsafe { std::ptr::copy_nonoverlapping(self.mapped.cast::<f32>(), out.as_mut_ptr(), out.len()) };
+    }
+
     /// # Safety
     /// The GPU must no longer use the buffer.
     pub unsafe fn destroy(&mut self, gpu: &Gpu) {

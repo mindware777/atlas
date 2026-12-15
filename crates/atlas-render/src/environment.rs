@@ -17,6 +17,20 @@ impl Default for Camera {
     }
 }
 
+/// A point or spot light, gathered per frame with
+/// [`Renderer::add_light`](crate::Renderer::add_light). No shadows.
+#[derive(Clone, Copy, Debug)]
+pub struct Light {
+    pub position: DVec3,
+    /// Linear RGB radiance scale (color × intensity).
+    pub color: Vec3,
+    /// Influence ends smoothly at this distance (meters).
+    pub radius: f32,
+    /// Spot light: unit direction plus inner/outer cone half-angles in
+    /// radians. `None` = omnidirectional.
+    pub spot: Option<(Vec3, f32, f32)>,
+}
+
 /// All colors are linear RGB.
 #[derive(Clone, Copy, Debug)]
 pub struct Environment {
@@ -31,6 +45,15 @@ pub struct Environment {
     pub fog_density: f32,
     pub exposure: f32,
     pub shadows: bool,
+    /// Half-size in meters of the square region the sun shadow map covers.
+    /// Small values give crisp shadows (interiors), large ones reach far.
+    pub shadow_extent: f32,
+    /// World point the shadow region is centered on; `None` follows the
+    /// camera (a bit ahead of it).
+    pub shadow_center: Option<DVec3>,
+    /// Sun visibility beyond the shadow region: 1 = lit (open worlds),
+    /// 0 = shadowed (interiors, where most space is under a roof).
+    pub shadow_fallback: f32,
 }
 
 impl Default for Environment {
@@ -83,6 +106,9 @@ impl Environment {
             fog_density: 0.0025,
             exposure: mix(Vec3::splat(2.2), Vec3::splat(0.85), day).x,
             shadows: true,
+            shadow_extent: 60.0,
+            shadow_center: None,
+            shadow_fallback: 1.0,
         }
     }
 }

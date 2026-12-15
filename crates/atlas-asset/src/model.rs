@@ -9,7 +9,7 @@ use crate::bin::{ReadResult, Reader, Writer};
 const MAGIC: &[u8; 4] = b"ATLM";
 /// Bump whenever the format or the importer's output changes; old cooked
 /// files are then re-cooked automatically.
-pub const MODEL_VERSION: u32 = 1;
+pub const MODEL_VERSION: u32 = 2;
 
 /// GPU vertex layout (36 bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -41,6 +41,15 @@ pub struct MaterialData {
     pub flags: u32,
 }
 
+/// Per-vertex skinning influences (up to four joints of the mesh's skin).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkinVertex {
+    /// Indices into [`SkinData::joints`].
+    pub joints: [u16; 4],
+    /// Normalized weights (sum to 1).
+    pub weights: [f32; 4],
+}
+
 /// One glTF primitive: a single draw.
 #[derive(Clone, Debug)]
 pub struct MeshData {
@@ -49,6 +58,18 @@ pub struct MeshData {
     pub material: u32,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
+    /// Same length as `vertices` when the mesh is skinned, else empty.
+    pub skin: Vec<SkinVertex>,
+}
+
+/// A skeleton binding: joint nodes and their inverse bind matrices.
+#[derive(Clone, Debug, Default)]
+pub struct SkinData {
+    pub name: String,
+    /// Node indices.
+    pub joints: Vec<u32>,
+    /// Model space → joint space at bind time, one per joint.
+    pub inverse_bind: Vec<Mat4>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +81,9 @@ pub struct NodeData {
     pub rotation: Quat,
     pub scale: Vec3,
     pub meshes: Vec<u32>,
+    /// Skin used by this node's meshes (they are then posed by joints and
+    /// the node's own transform is ignored, as in glTF).
+    pub skin: Option<u32>,
 }
 
 impl NodeData {
@@ -113,6 +137,7 @@ pub struct ModelData {
     pub meshes: Vec<MeshData>,
     pub nodes: Vec<NodeData>,
     pub animations: Vec<AnimationData>,
+    pub skins: Vec<SkinData>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
 }
@@ -161,6 +186,13 @@ impl ModelData {
             for &i in &m.indices {
                 w.u32(i);
             }
+            w.len(m.skin.len());
+            for sv in &m.skin {
+                for &j in &sv.joints {
+                    w.u16(j);
+                }
+                w.f32s(&sv.weights);
+            }
         }
         w.len(self.nodes.len());
         for n in &self.nodes {
@@ -173,6 +205,7 @@ impl ModelData {
             for &m in &n.meshes {
                 w.u32(m);
             }
+            w.i32(n.skin.map_or(-1, |s| s as i32));
         }
         w.len(self.animations.len());
         for a in &self.animations {
@@ -188,6 +221,15 @@ impl ModelData {
                 for v in &c.values {
                     w.f32s(v);
                 }
+            }
+        }
+        w.len(self.skins.len());
+        for s in &self.skins {
+            w.str(&s.name);
+            w.len(s.joints.len());
+            for (&j, ib) in s.joints.iter().zip(&s.inverse_bind) {
+                w.u32(j);
+                w.f32s(&ib.to_cols_array());
             }
         }
         w.f32s(&self.bounds_min.to_array());
@@ -243,7 +285,16 @@ impl ModelData {
                 }
                 indices.push(i);
             }
-            m.meshes.push(MeshData { vertices, indices, material, bounds_min, bounds_max });
+            let ns = r.len(24)?;
+            if ns != 0 && ns != nv {
+                return Err("skin vertex count mismatch".into());
+            }
+            let mut skin = Vec::with_capacity(ns);
+            for _ in 0..ns {
+                let joints = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
+                skin.push(SkinVertex { joints, weights: r.f32_array()? });
+            }
+            m.meshes.push(MeshData { vertices, indices, material, bounds_min, bounds_max, skin });
         }
         for i in 0..r.len(48)? {
             let name = r.str()?;
@@ -263,7 +314,9 @@ impl ModelData {
                 }
                 meshes.push(mi);
             }
-            m.nodes.push(NodeData { name, parent, translation, rotation: Quat::from_xyzw(x, y, z, w), scale, meshes });
+            let sk = r.i32()?;
+            let skin = if sk >= 0 { Some(sk as u32) } else { None };
+            m.nodes.push(NodeData { name, parent, translation, rotation: Quat::from_xyzw(x, y, z, w), scale, meshes, skin });
         }
         for _ in 0..r.len(12)? {
             let name = r.str()?;
@@ -293,6 +346,31 @@ impl ModelData {
                 channels.push(ChannelData { node, path, interpolation, times, values });
             }
             m.animations.push(AnimationData { name, duration, channels });
+        }
+        for _ in 0..r.len(8)? {
+            let name = r.str()?;
+            let mut s = SkinData { name, ..Default::default() };
+            for _ in 0..r.len(68)? {
+                let j = r.u32()?;
+                if j as usize >= m.nodes.len() {
+                    return Err("skin joint out of range".into());
+                }
+                s.joints.push(j);
+                s.inverse_bind.push(Mat4::from_cols_array(&r.f32_array::<16>()?));
+            }
+            m.skins.push(s);
+        }
+        for n in &m.nodes {
+            if n.skin.is_some_and(|s| s as usize >= m.skins.len()) {
+                return Err("node skin out of range".into());
+            }
+        }
+        for mesh in &m.meshes {
+            if let Some(s) = mesh.skin.iter().flat_map(|v| v.joints).max()
+                && m.skins.iter().all(|sk| (s as usize) >= sk.joints.len())
+            {
+                return Err("skin joint index out of range".into());
+            }
         }
         m.bounds_min = Vec3::from_slice(&r.f32_array::<3>()?);
         m.bounds_max = Vec3::from_slice(&r.f32_array::<3>()?);

@@ -76,21 +76,24 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use crate::windows::kernel32::{FreeLibrary, GetLastError, GetProcAddress, LoadLibraryW};
     use std::ffi::{CStr, c_void};
     use std::ptr::NonNull;
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{PCSTR, PCWSTR};
 
     pub fn open(name: &str) -> Result<NonNull<c_void>, String> {
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
-        NonNull::new(h).ok_or_else(|| format!("{name}: error {}", unsafe { GetLastError() }))
+        let h = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map_err(|e| format!("{name}: {e}"))?;
+        NonNull::new(h.0).ok_or_else(|| format!("{name}: null module handle"))
     }
 
     pub fn sym(h: NonNull<c_void>, name: &CStr) -> Option<NonNull<c_void>> {
-        NonNull::new(unsafe { GetProcAddress(h.as_ptr(), name.as_ptr()) })
+        let f = unsafe { GetProcAddress(HMODULE(h.as_ptr()), PCSTR(name.as_ptr().cast())) }?;
+        NonNull::new(f as *mut c_void)
     }
 
     pub fn close(h: NonNull<c_void>) {
-        unsafe { FreeLibrary(h.as_ptr()) };
+        let _ = unsafe { FreeLibrary(HMODULE(h.as_ptr())) };
     }
 }

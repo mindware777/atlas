@@ -13,11 +13,27 @@ pub struct Settings {
     pub vsync: bool,
     /// Vulkan validation layer (slow; for development).
     pub gpu_validation: bool,
+    /// Linux: ALSA device (`default`). Windows: ignored. `none`: no sound.
+    pub audio_device: String,
+    /// 0..1 (values above 1 amplify).
+    pub master_volume: f32,
+    /// Language id of the text (`en`, `ko`, ...). Languages other than the
+    /// game's base need their pack in the user data directory (see
+    /// `atlas::i18n`).
+    pub language: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { render_width: 1920, render_height: 1080, vsync: true, gpu_validation: cfg!(debug_assertions) }
+        Self {
+            render_width: 1920,
+            render_height: 1080,
+            vsync: true,
+            gpu_validation: cfg!(debug_assertions),
+            audio_device: "default".into(),
+            master_volume: 1.0,
+            language: "en".into(),
+        }
     }
 }
 
@@ -27,7 +43,7 @@ impl Settings {
     pub fn load_or_create(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let Some(cfg) = Config::load(path)? else {
             let s = Self::default();
-            match std::fs::write(path, s.to_file_text()) {
+            match s.save(path) {
                 Ok(()) => info!("wrote default settings to {}", path.display()),
                 Err(e) => warn!("could not write {}: {e}", path.display()),
             }
@@ -40,6 +56,9 @@ impl Settings {
             render_height: cfg.get("render_height", "a pixel count")?.unwrap_or(d.render_height),
             vsync: cfg.get_bool("vsync")?.unwrap_or(d.vsync),
             gpu_validation: cfg.get_bool("gpu_validation")?.unwrap_or(d.gpu_validation),
+            audio_device: cfg.get_str("audio_device").map_or(d.audio_device.clone(), str::to_owned),
+            master_volume: cfg.get("master_volume", "a number")?.unwrap_or(d.master_volume),
+            language: cfg.get_str("language").map_or(d.language.clone(), str::to_owned),
         };
         for key in cfg.keys() {
             if !KNOWN_KEYS.contains(&key) {
@@ -59,13 +78,34 @@ impl Settings {
              render_width = {}\n\
              render_height = {}\n\
              vsync = {}\n\
-             gpu_validation = {}\n",
+             gpu_validation = {}\n\
+             # ALSA device on Linux (`default`); ignored on Windows. `none` = no sound.\n\
+             audio_device = {}\n\
+             master_volume = {}\n\
+             # Text language. Others than the game's own need their pack (Options menu downloads it).\n\
+             language = {}\n",
             self.render_width,
             self.render_height,
             on(self.vsync),
             on(self.gpu_validation),
+            self.audio_device,
+            self.master_volume,
+            self.language,
         )
+    }
+
+    /// Writes the settings for the next start (the running game keeps the
+    /// ones it started with).
+    /// Creates the parent directory if needed.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut part = path.as_os_str().to_owned();
+        part.push(".part");
+        std::fs::write(&part, self.to_file_text())?;
+        std::fs::rename(&part, path)
     }
 }
 
-const KNOWN_KEYS: &[&str] = &["render_width", "render_height", "vsync", "gpu_validation"];
+const KNOWN_KEYS: &[&str] = &["render_width", "render_height", "vsync", "gpu_validation", "audio_device", "master_volume", "language"];
