@@ -1,0 +1,221 @@
+//! atlas — open-world game engine.
+//!
+//! Games implement [`Game`] and call [`run`]. Everything else is reachable
+//! through this crate's re-exports.
+
+mod input;
+mod settings;
+
+use std::error::Error;
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Instant;
+
+pub use atlas_asset as asset;
+pub use atlas_core as core;
+pub use atlas_core::math;
+pub use atlas_core::{debug, error, info, trace, warn};
+pub use atlas_physics as physics;
+pub use atlas_platform::{Event, Key, MouseButton};
+pub use atlas_render as render;
+pub use atlas_world as world;
+pub use input::Input;
+pub use settings::Settings;
+
+use atlas_core::jobs::JobPool;
+use atlas_gpu::{Gpu, GpuDesc};
+use atlas_platform::{Window, WindowDesc};
+use atlas_render::{Model, Renderer, RendererDesc};
+
+pub struct AppDesc<'a> {
+    pub title: &'a str,
+    /// Short lowercase identifier (X11 WM_CLASS, Win32 class name).
+    pub id: &'a str,
+    pub settings_path: &'a Path,
+}
+
+pub trait Game: Sized {
+    fn init(engine: &mut Engine) -> Result<Self, Box<dyn Error>>;
+    /// Called once per frame between the renderer's begin/end. Issue draws
+    /// and UI here. `dt` is in seconds.
+    fn update(&mut self, engine: &mut Engine, dt: f32);
+}
+
+/// Engine services available to the game.
+pub struct Engine {
+    settings: Settings,
+    input: Input,
+    renderer: Renderer,
+    jobs: JobPool,
+    // After `renderer`: the surface must be destroyed before the window.
+    window: Window,
+    focused: bool,
+    quit: bool,
+    elapsed: f64,
+    frame_time: f32,
+    timings: FrameTimings,
+}
+
+/// Smoothed CPU time per frame phase, milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTimings {
+    /// Waiting for the GPU to release the frame's resources.
+    pub wait: f32,
+    /// `Game::update` (simulation, streaming, draw submission).
+    pub update: f32,
+    /// Culling, batching, command recording, submit and present.
+    pub render: f32,
+}
+
+impl Engine {
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    pub fn input(&self) -> &Input {
+        &self.input
+    }
+    pub fn renderer(&mut self) -> &mut Renderer {
+        &mut self.renderer
+    }
+    /// Background worker threads, shared by every engine system. Clone it
+    /// to keep a handle.
+    pub fn jobs(&self) -> &JobPool {
+        &self.jobs
+    }
+    pub fn has_focus(&self) -> bool {
+        self.focused
+    }
+    /// Seconds since the main loop started.
+    pub fn elapsed(&self) -> f64 {
+        self.elapsed
+    }
+    /// Smoothed frame time in seconds.
+    pub fn frame_time(&self) -> f32 {
+        self.frame_time
+    }
+    pub fn timings(&self) -> FrameTimings {
+        self.timings
+    }
+    pub fn frame_count(&self) -> u64 {
+        self.renderer.frame_count()
+    }
+    /// Relative mouse mode (pointer hidden and captured). On by default.
+    pub fn set_mouse_captured(&mut self, captured: bool) {
+        self.window.set_mouse_captured(captured);
+    }
+    /// Loads a cooked model (`.amdl`) and uploads it to the GPU.
+    pub fn load_model(&mut self, path: &Path) -> Result<Model, Box<dyn Error>> {
+        let data = asset::ModelData::load(path)?;
+        let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        Ok(self.renderer.load_model(&data, &name)?)
+    }
+    /// Exit after the current frame.
+    pub fn quit(&mut self) {
+        self.quit = true;
+    }
+}
+
+/// Runs the game until it quits. Errors are logged and turned into a
+/// failing exit code.
+pub fn run<G: Game>(desc: &AppDesc<'_>) -> ExitCode {
+    match run_inner::<G>(desc) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("fatal: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_inner<G: Game>(desc: &AppDesc<'_>) -> Result<(), Box<dyn Error>> {
+    info!("{} starting (atlas {})", desc.title, env!("CARGO_PKG_VERSION"));
+    let settings = Settings::load_or_create(desc.settings_path)?;
+    info!("settings: {settings:?}");
+
+    // Testing hook: exit by itself after N frames.
+    let exit_after: Option<u64> = std::env::var("ATLAS_EXIT_AFTER_FRAMES").ok().and_then(|v| v.parse().ok());
+
+    let window = Window::new(&WindowDesc { title: desc.title, class: desc.id })?;
+    let gpu = Gpu::new(&GpuDesc { app_name: desc.title, validation: settings.gpu_validation }, window.surface_handle())?;
+    let renderer = Renderer::new(
+        gpu,
+        &RendererDesc { render_width: settings.render_width, render_height: settings.render_height, vsync: settings.vsync },
+        window.size(),
+    )?;
+    let mut engine = Engine {
+        settings,
+        input: Input::new(),
+        renderer,
+        jobs: JobPool::new(0),
+        window,
+        focused: true,
+        quit: false,
+        elapsed: 0.0,
+        frame_time: 1.0 / 60.0,
+        timings: FrameTimings::default(),
+    };
+    // Declared after `engine`, so it is dropped first.
+    info!("job pool: {} worker threads", engine.jobs.threads());
+    let mut game = G::init(&mut engine)?;
+
+    let mut events = Vec::new();
+    let start = Instant::now();
+    let mut last = start;
+    while !engine.quit {
+        engine.input.begin_frame();
+        events.clear();
+        engine.window.poll_events(&mut events);
+        for &ev in &events {
+            match ev {
+                Event::CloseRequested => engine.quit = true,
+                Event::FocusGained => engine.focused = true,
+                Event::FocusLost => {
+                    engine.focused = false;
+                    engine.input.release_all();
+                }
+                Event::KeyDown(k) => engine.input.key_down(k),
+                Event::KeyUp(k) => engine.input.key_up(k),
+                Event::MouseDown(b) => engine.input.mouse_button(b, true),
+                Event::MouseUp(b) => engine.input.mouse_button(b, false),
+                Event::MouseMotion { dx, dy } => engine.input.mouse_motion(dx, dy),
+                Event::MouseWheel(s) => engine.input.mouse_wheel(s),
+                Event::SurfaceResized { width, height } => engine.renderer.surface_resized(width, height),
+            }
+        }
+
+        let now = Instant::now();
+        let raw_dt = (now - last).as_secs_f32();
+        last = now;
+        // Clamp so a long stall (debugger, loading hitch) doesn't explode simulation.
+        let dt = raw_dt.min(0.1);
+        engine.frame_time += (raw_dt - engine.frame_time) * 0.05;
+        engine.elapsed = (now - start).as_secs_f64();
+
+        let t0 = Instant::now();
+        engine.renderer.begin_frame(dt)?;
+        let t1 = Instant::now();
+        game.update(&mut engine, dt);
+        if engine.quit {
+            break;
+        }
+        let t2 = Instant::now();
+        engine.renderer.end_frame()?;
+        let t3 = Instant::now();
+        let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1000.0;
+        let t = &mut engine.timings;
+        t.wait += (ms(t0, t1) - t.wait) * 0.05;
+        t.update += (ms(t1, t2) - t.update) * 0.05;
+        t.render += (ms(t2, t3) - t.render) * 0.05;
+
+        if exit_after.is_some_and(|n| engine.renderer.frame_count() >= n) {
+            info!("ATLAS_EXIT_AFTER_FRAMES reached");
+            engine.quit = true;
+        }
+    }
+
+    let frames = engine.renderer.frame_count();
+    let secs = start.elapsed().as_secs_f64();
+    info!("shutting down: {frames} frames in {secs:.1}s ({:.1} fps avg)", frames as f64 / secs.max(1e-9));
+    drop(game);
+    Ok(())
+}

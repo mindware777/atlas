@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# The only external crate allowed in the engine. Default features are off so
+# that `libloading` is not pulled in — we load the Vulkan library ourselves.
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
+
+atlas-core = { path = "crates/atlas-core" }
+atlas-sys = { path = "crates/atlas-sys" }
+atlas-platform = { path = "crates/atlas-platform" }
+atlas-gpu = { path = "crates/atlas-gpu" }
+atlas-render = { path = "crates/atlas-render" }
+atlas-asset = { path = "crates/atlas-asset" }
+atlas-physics = { path = "crates/atlas-physics" }
+atlas-world = { path = "crates/atlas-world" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

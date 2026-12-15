@@ -1,0 +1,11 @@
+[package]
+name = "atlas-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+atlas-core.workspace = true
+atlas-asset.workspace = true
+atlas-physics.workspace = true
+atlas-render.workspace = true
