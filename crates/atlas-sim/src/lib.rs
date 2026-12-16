@@ -4,7 +4,7 @@
 //! few near the player can afford full detail. This crate will hold the
 //! game-agnostic machinery for that; the game supplies the people, places,
 //! rules and decisions. Nothing lives here yet: the first implementation is
-//! in the EVERWORLD: PRISON app (`prison/src/sim/`, described in
+//! in the Prison app (`prison/src/sim/`, described in
 //! `prison/docs/sim-architecture.md`), and pieces move here once a second
 //! game needs them or they have stopped changing.
 //!

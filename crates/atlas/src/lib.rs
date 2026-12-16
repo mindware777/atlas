@@ -3,6 +3,7 @@
 //! Games implement [`Game`] and call [`run`]. Everything else is reachable
 //! through this crate's re-exports.
 
+pub mod dev;
 mod input;
 pub mod language;
 mod settings;
@@ -44,6 +45,10 @@ pub struct AppDesc<'a> {
     /// `language` setting is layered on top at startup. `None`: no text
     /// catalog.
     pub base_language: Option<&'a str>,
+    /// The developer panel (F12, see [`dev`]). Typically on for
+    /// development builds and off in shipped ones. `ATLAS_DEV` forces it
+    /// on.
+    pub dev_tools: bool,
 }
 
 pub trait Game: Sized {
@@ -51,6 +56,9 @@ pub trait Game: Sized {
     /// Called once per frame between the renderer's begin/end. Issue draws
     /// and UI here. `dt` is in seconds.
     fn update(&mut self, engine: &mut Engine, dt: f32);
+    /// Adds the game's rows to the developer panel (only called while it
+    /// is open). Runs after `update`, in the same frame.
+    fn dev(&mut self, _engine: &mut Engine, _ui: &mut dev::DevUi<'_>) {}
 }
 
 /// Engine services available to the game.
@@ -69,6 +77,8 @@ pub struct Engine {
     elapsed: f64,
     frame_time: f32,
     timings: FrameTimings,
+    /// Offline mode: every frame advances by this, whatever the wall clock.
+    fixed_dt: Option<f32>,
 }
 
 /// Smoothed CPU time per frame phase, milliseconds.
@@ -141,6 +151,13 @@ impl Engine {
         self.data_dir().map(|d| d.join("lang"))
     }
     /// Exit after the current frame.
+    /// Offline rendering: every frame advances simulation time by `dt`
+    /// regardless of how long it took (`None`: real time, the default).
+    /// [`Engine::elapsed`] then counts simulated time too.
+    pub fn set_fixed_dt(&mut self, dt: Option<f32>) {
+        self.fixed_dt = dt;
+    }
+
     pub fn quit(&mut self) {
         self.quit = true;
     }
@@ -182,10 +199,18 @@ fn run_inner<G: Game>(desc: &AppDesc<'_>) -> Result<(), Box<dyn Error>> {
     let gpu = Gpu::new(&GpuDesc { app_name: desc.title, validation: settings.gpu_validation }, window.surface_handle())?;
     let renderer = Renderer::new(
         gpu,
-        &RendererDesc { render_width: settings.render_width, render_height: settings.render_height, vsync: settings.vsync },
+        &RendererDesc {
+            render_width: settings.render_width,
+            render_height: settings.render_height,
+            vsync: settings.vsync,
+            shadow_resolution: settings.shadow_resolution,
+        },
         window.size(),
     )?;
     let audio = Audio::new(&AudioDesc { device: settings.audio_device.clone(), master_volume: settings.master_volume });
+    let dev_env = std::env::var("ATLAS_DEV").unwrap_or_default();
+    let dev_tools = desc.dev_tools || matches!(dev_env.as_str(), "1" | "stats" | "panel");
+    let mut dev = dev_tools.then(|| dev::DevPanel::new(&settings, &dev_env));
     let mut engine = Engine {
         settings,
         settings_path: desc.settings_path.to_owned(),
@@ -200,7 +225,10 @@ fn run_inner<G: Game>(desc: &AppDesc<'_>) -> Result<(), Box<dyn Error>> {
         elapsed: 0.0,
         frame_time: 1.0 / 60.0,
         timings: FrameTimings::default(),
+        fixed_dt: None,
     };
+    let q = *engine.renderer.quality();
+    engine.renderer.set_quality(render::Quality { shadow_filter: engine.settings.shadow_filter, draw_distance: engine.settings.draw_distance, ..q });
     // Declared after `engine`, so it is dropped first.
     info!("job pool: {} worker threads", engine.jobs.threads());
     let mut game = G::init(&mut engine)?;
@@ -234,14 +262,27 @@ fn run_inner<G: Game>(desc: &AppDesc<'_>) -> Result<(), Box<dyn Error>> {
         let raw_dt = (now - last).as_secs_f32();
         last = now;
         // Clamp so a long stall (debugger, loading hitch) doesn't explode simulation.
-        let dt = raw_dt.min(0.1);
+        let dt = engine.fixed_dt.unwrap_or(raw_dt.min(0.1));
         engine.frame_time += (raw_dt - engine.frame_time) * 0.05;
-        engine.elapsed = (now - start).as_secs_f64();
+        engine.elapsed = match engine.fixed_dt {
+            Some(f) => engine.elapsed + f as f64,
+            None => (now - start).as_secs_f64(),
+        };
 
         let t0 = Instant::now();
         engine.renderer.begin_frame(dt)?;
         let t1 = Instant::now();
+        // While the developer panel has the keyboard, the game sees no input.
+        let captured = dev.as_mut().is_some_and(|d| d.input(&engine.input));
+        let held = captured.then(|| std::mem::replace(&mut engine.input, Input::new()));
         game.update(&mut engine, dt);
+        if let Some(d) = &mut dev {
+            d.record(raw_dt * 1000.0, engine.renderer.gpu_time_ms());
+            d.frame(&mut engine, dt, |e, ui| game.dev(e, ui));
+        }
+        if let Some(input) = held {
+            engine.input = input;
+        }
         engine.audio.update();
         if engine.quit {
             break;

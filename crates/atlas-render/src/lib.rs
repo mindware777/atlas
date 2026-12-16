@@ -21,6 +21,7 @@ mod environment;
 mod font;
 mod gpu_types;
 mod model;
+mod quality;
 mod retarget;
 mod skin;
 mod text;
@@ -41,6 +42,7 @@ pub use environment::{Camera, Environment, Light};
 pub use text::{FontId, FontSource, Glyph, LineMetrics};
 use gpu_types::*;
 pub use model::{MaterialId, MeshId, Model, Pose, Trs};
+pub use quality::{DebugView, Quality};
 pub use retarget::{Retarget, RootMotion};
 pub use skin::SkinnedInstance;
 pub use ui::{Color, UiList};
@@ -49,14 +51,15 @@ pub const FRAMES_IN_FLIGHT: usize = 2;
 
 const SCENE_COLOR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
-const SHADOW_RES: u32 = 2048;
+/// Default sun shadow map size.
+pub const SHADOW_RESOLUTION: u32 = 2048;
 
 const MAX_TEXTURES: u32 = 1024;
 const MAX_MATERIALS: u32 = 4096;
 const MAX_INSTANCES: u64 = 262_144;
 const MAX_UI_VERTICES: u64 = 131072;
-const VERTEX_CAPACITY: u32 = 4_000_000;
-const INDEX_CAPACITY: u32 = 12_000_000;
+const VERTEX_CAPACITY: u32 = 6_000_000;
+const INDEX_CAPACITY: u32 = 18_000_000;
 const STAGING_BYTES: u64 = 32 << 20;
 
 mod shaders {
@@ -67,6 +70,7 @@ mod shaders {
     }
     pub const MESH_VERT: &[u8] = spv!("mesh.vert");
     pub const MESH_FRAG: &[u8] = spv!("mesh.frag");
+    pub const SHADOW_FRAG: &[u8] = spv!("shadow.frag");
     pub const SHADOW_VERT: &[u8] = spv!("shadow.vert");
     pub const FULLSCREEN_VERT: &[u8] = spv!("fullscreen.vert");
     pub const SKY_FRAG: &[u8] = spv!("sky.frag");
@@ -80,6 +84,8 @@ pub struct RendererDesc {
     pub render_width: u32,
     pub render_height: u32,
     pub vsync: bool,
+    /// Sun shadow map size in texels (square), 512..=8192.
+    pub shadow_resolution: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,11 +114,18 @@ pub struct DrawParams {
     /// False: ignore the sun shadow map (always sunlit), e.g. scenery far
     /// outside the shadow region.
     pub receive_shadow: bool,
+    /// Casts sun shadows only while the camera is within this distance of
+    /// the mesh center (0 = at any distance). Small things far away don't
+    /// need to cost a shadow draw.
+    pub shadow_distance: f32,
+    /// Only casts a shadow, never drawn: a low-poly shadow proxy for a
+    /// detailed mesh drawn with `cast_shadow: false`.
+    pub shadow_only: bool,
 }
 
 impl Default for DrawParams {
     fn default() -> Self {
-        Self { tint: [1.0; 4], cast_shadow: true, max_distance: 0.0, min_distance: 0.0, receive_shadow: true }
+        Self { tint: [1.0; 4], cast_shadow: true, max_distance: 0.0, min_distance: 0.0, receive_shadow: true, shadow_distance: 0.0, shadow_only: false }
     }
 }
 
@@ -234,6 +247,7 @@ struct Shaders {
     mesh_vert: vk::ShaderModule,
     mesh_frag: vk::ShaderModule,
     shadow_vert: vk::ShaderModule,
+    shadow_frag: vk::ShaderModule,
     fullscreen_vert: vk::ShaderModule,
     sky_frag: vk::ShaderModule,
     composite_frag: vk::ShaderModule,
@@ -241,8 +255,21 @@ struct Shaders {
     ui_frag: vk::ShaderModule,
 }
 
+/// A presented frame copied back to the CPU ([`Renderer::set_capture`]).
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Byte order of `pixels`: BGRA if true, else RGBA (sRGB-encoded).
+    pub bgra: bool,
+    pub pixels: Vec<u8>,
+}
+
 pub struct Renderer {
     kernels: Vec<compute::Kernel>,
+    /// Frame capture: copy each presented image back (offline recording).
+    capture: bool,
+    capture_buf: Option<Buffer>,
+    captured: Option<CapturedFrame>,
     frames: Vec<Frame>,
     frame_index: usize,
     frame_count: u64,
@@ -255,6 +282,14 @@ pub struct Renderer {
     vsync: bool,
 
     render_extent: vk::Extent2D,
+    shadow_res: u32,
+    quality: Quality,
+    /// Two GPU timestamps per frame in flight (start, end of the frame's
+    /// commands). `None` when the queue cannot time.
+    timer: Option<vk::QueryPool>,
+    /// Which frame slots have timestamps pending.
+    timed: [bool; FRAMES_IN_FLIGHT],
+    gpu_ms: Option<f32>,
     scene_color: Image,
     depth: Image,
     shadow_map: Image,
@@ -314,6 +349,10 @@ impl Renderer {
             return Err(GpuError::Msg(format!("{SCENE_COLOR_FORMAT:?} lacks {needed:?}")));
         }
         let render_extent = vk::Extent2D { width: desc.render_width, height: desc.render_height };
+        if !(512..=8192).contains(&desc.shadow_resolution) {
+            return Err(GpuError::Msg(format!("shadow resolution {} is out of range (512..=8192)", desc.shadow_resolution)));
+        }
+        let shadow_res = desc.shadow_resolution;
 
         // Everything below is created into `Renderer` field by field; on
         // error, values created so far are dropped without GPU cleanup —
@@ -330,7 +369,7 @@ impl Renderer {
         )?;
         let depth = image(render_extent, DEPTH_FORMAT, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, vk::ImageAspectFlags::DEPTH, "depth")?;
         let shadow_map = image(
-            vk::Extent2D { width: SHADOW_RES, height: SHADOW_RES },
+            vk::Extent2D { width: shadow_res, height: shadow_res },
             DEPTH_FORMAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::DEPTH,
@@ -469,6 +508,7 @@ impl Renderer {
         let shaders = Shaders {
             mesh_vert: create_shader_module(&gpu, shaders::MESH_VERT, "mesh.vert")?,
             mesh_frag: create_shader_module(&gpu, shaders::MESH_FRAG, "mesh.frag")?,
+            shadow_frag: create_shader_module(&gpu, shaders::SHADOW_FRAG, "shadow.frag")?,
             shadow_vert: create_shader_module(&gpu, shaders::SHADOW_VERT, "shadow.vert")?,
             fullscreen_vert: create_shader_module(&gpu, shaders::FULLSCREEN_VERT, "fullscreen.vert")?,
             sky_frag: create_shader_module(&gpu, shaders::SKY_FRAG, "sky.frag")?,
@@ -477,7 +517,11 @@ impl Renderer {
             ui_frag: create_shader_module(&gpu, shaders::UI_FRAG, "ui.frag")?,
         };
 
+        let timer = create_timer(&gpu);
         let mut this = Self {
+            capture: false,
+            capture_buf: None,
+            captured: None,
             frames: Vec::with_capacity(FRAMES_IN_FLIGHT),
             frame_index: 0,
             frame_count: 0,
@@ -488,6 +532,11 @@ impl Renderer {
             surface_size,
             vsync: desc.vsync,
             render_extent,
+            shadow_res,
+            quality: Quality::default(),
+            timer,
+            timed: [false; FRAMES_IN_FLIGHT],
+            gpu_ms: None,
             scene_color,
             depth,
             shadow_map,
@@ -554,11 +603,55 @@ impl Renderer {
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
     }
+    pub fn quality(&self) -> &Quality {
+        &self.quality
+    }
+    pub fn set_quality(&mut self, q: Quality) {
+        self.quality = Quality {
+            shadow_filter: q.shadow_filter.min(Quality::MAX_SHADOW_FILTER),
+            max_lights: q.max_lights.clamp(1, MAX_LIGHTS as u32),
+            draw_distance: q.draw_distance.max(0.01),
+            exposure: q.exposure.max(0.0),
+            ..q
+        };
+    }
+    pub fn vsync(&self) -> bool {
+        self.vsync
+    }
+    /// Switches the present mode (the swapchain is rebuilt next frame).
+    pub fn set_vsync(&mut self, on: bool) {
+        if on != self.vsync {
+            self.vsync = on;
+            self.swapchain_dirty = true;
+        }
+    }
+    pub fn shadow_resolution(&self) -> u32 {
+        self.shadow_res
+    }
+    /// GPU time of the most recently completed frame, milliseconds
+    /// (`None` if the GPU cannot time its queue).
+    pub fn gpu_time_ms(&self) -> Option<f32> {
+        self.gpu_ms
+    }
     pub fn render_extent(&self) -> (u32, u32) {
         (self.render_extent.width, self.render_extent.height)
     }
     pub fn frame_count(&self) -> u64 {
         self.frame_count
+    }
+
+    /// Copies every presented frame back to the CPU (slow: each frame then
+    /// waits for the GPU). For offline recording; see [`Renderer::take_capture`].
+    /// False if the swapchain images can't be copied on this platform.
+    pub fn set_capture(&mut self, on: bool) -> bool {
+        self.capture = on;
+        !on || self.swapchain.as_ref().is_none_or(|s| s.capturable)
+    }
+
+    /// The last frame presented since capture was turned on (each frame is
+    /// returned once).
+    pub fn take_capture(&mut self) -> Option<CapturedFrame> {
+        self.captured.take()
     }
     /// Stats of the last rendered frame.
     pub fn stats(&self) -> FrameStats {
@@ -595,19 +688,38 @@ impl Renderer {
     }
 
     pub fn create_material(&mut self, desc: &MaterialDesc) -> Result<MaterialId> {
-        self.material_with_maps(desc, None)
+        self.material_with_maps(desc, None, 0)
     }
 
     /// OpenGL tangent normal + occlusion/roughness/metallic, both linear, sharing the base UVs.
     pub fn create_pbr_material(&mut self, desc: &MaterialDesc, normal: TextureId, orm: TextureId) -> Result<MaterialId> {
-        self.material_with_maps(desc, Some((normal, orm)))
+        self.material_with_maps(desc, Some((normal, orm)), 0)
     }
 
-    fn material_with_maps(&mut self, desc: &MaterialDesc, maps: Option<(TextureId, TextureId)>) -> Result<MaterialId> {
+    /// Alpha-tested fibers. Texture V follows the root-to-tip direction.
+    pub fn create_fiber_material(&mut self, texture: TextureId) -> Result<MaterialId> {
+        let desc = MaterialDesc { color: [1.0; 4], texture: Some(texture), unlit: false };
+        self.material_with_maps(&desc, None, 2)
+    }
+
+    /// Fibers multiplied by `color` (linear RGBA), e.g. hair dye over a
+    /// neutral gray texture.
+    pub fn create_tinted_fiber_material(&mut self, texture: TextureId, color: [f32; 4]) -> Result<MaterialId> {
+        let desc = MaterialDesc { color, texture: Some(texture), unlit: false };
+        self.material_with_maps(&desc, None, 2)
+    }
+
+    /// Skin uses wrapped diffuse falloff with the same PBR input maps.
+    pub fn create_skin_material(&mut self, color: [f32; 4], texture: TextureId, normal: TextureId, orm: TextureId) -> Result<MaterialId> {
+        let desc = MaterialDesc { color, texture: Some(texture), unlit: false };
+        self.material_with_maps(&desc, Some((normal, orm)), 4)
+    }
+
+    fn material_with_maps(&mut self, desc: &MaterialDesc, maps: Option<(TextureId, TextureId)>, flags: u32) -> Result<MaterialId> {
         let gpu_mat = GpuMaterial {
             color: desc.color,
             texture: desc.texture.map_or(u32::MAX, |t| t.0),
-            flags: if desc.unlit { MATERIAL_UNLIT } else { 0 },
+            flags: if desc.unlit { MATERIAL_UNLIT } else { flags },
             normal: maps.map_or(u32::MAX, |(n, _)| n.0),
             orm: maps.map_or(u32::MAX, |(_, o)| o.0),
         };
@@ -807,6 +919,17 @@ impl Renderer {
     pub fn begin_frame(&mut self, dt: f32) -> Result<()> {
         let f = &mut self.frames[self.frame_index];
         unsafe { self.gpu.device().wait_for_fences(&[f.in_flight], true, u64::MAX) }.ctx("vkWaitForFences")?;
+        if let Some(pool) = self.timer
+            && std::mem::take(&mut self.timed[self.frame_index])
+        {
+            let mut ticks = [0u64; 2];
+            let first = self.frame_index as u32 * 2;
+            if unsafe { self.gpu.device().get_query_pool_results(pool, first, &mut ticks, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+                let ns = ticks[1].wrapping_sub(ticks[0]) as f64 * self.gpu.properties().limits.timestamp_period as f64;
+                self.gpu_ms = Some((ns / 1e6) as f32);
+            }
+        }
+        let f = &mut self.frames[self.frame_index];
         if self.pending_buffer_copies.is_empty() && self.pending_images.is_empty() {
             f.staging_used = 0;
         }
@@ -882,6 +1005,11 @@ impl Renderer {
                 .ctx("vkResetCommandPool")?;
             dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .ctx("vkBeginCommandBuffer")?;
+            if let Some(pool) = self.timer {
+                let first = self.frame_index as u32 * 2;
+                dev.cmd_reset_query_pool(cmd, pool, first, 2);
+                dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::NONE, pool, first);
+            }
         }
         self.record_uploads(cmd);
         let batches = self.prepare_instances();
@@ -889,6 +1017,13 @@ impl Renderer {
         self.record_shadow_pass(cmd, &batches.shadow);
         self.record_scene_pass(cmd, &batches.main);
         self.record_composite_pass(cmd, swap_image, swap_view, sc_extent);
+        let capture = self.capture && self.swapchain.as_ref().is_some_and(|s| s.capturable);
+        if capture {
+            self.record_capture(cmd, swap_image, sc_extent)?;
+        }
+        if let Some(pool) = self.timer {
+            unsafe { dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, pool, self.frame_index as u32 * 2 + 1) };
+        }
         unsafe { dev.end_command_buffer(cmd) }.ctx("vkEndCommandBuffer")?;
 
         let present_ready = self.present_ready[image_index as usize];
@@ -899,6 +1034,18 @@ impl Renderer {
         let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let submit = vk::SubmitInfo2::default().wait_semaphore_infos(&wait).command_buffer_infos(&cmds).signal_semaphore_infos(&signal);
         unsafe { dev.queue_submit2(self.gpu.queue(), &[submit], in_flight) }.ctx("vkQueueSubmit2")?;
+        self.timed[self.frame_index] = self.timer.is_some();
+        if capture {
+            unsafe { dev.wait_for_fences(&[in_flight], true, u64::MAX) }.ctx("vkWaitForFences")?;
+            let format = self.swapchain.as_ref().map_or(vk::Format::UNDEFINED, |s| s.format);
+            let mut pixels = vec![0u8; sc_extent.width as usize * sc_extent.height as usize * 4];
+            if let Some(buf) = &self.capture_buf {
+                // SAFETY: the frame's fence signalled, so the copy is done.
+                unsafe { buf.read_bytes(&mut pixels) };
+            }
+            let bgra = matches!(format, vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM);
+            self.captured = Some(CapturedFrame { width: sc_extent.width, height: sc_extent.height, bgra, pixels });
+        }
 
         let (wait_sems, swapchains, indices) = ([present_ready], [sc_handle], [image_index]);
         let present = vk::PresentInfoKHR::default().wait_semaphores(&wait_sems).swapchains(&swapchains).image_indices(&indices);
@@ -1120,7 +1267,7 @@ impl Renderer {
         };
         // Snap to whole shadow texels in world space so shadows don't shimmer
         // as the camera moves (done in f64: world coordinates are large).
-        let texel = (2.0 * shadow_half_extent / SHADOW_RES as f32) as f64;
+        let texel = (2.0 * shadow_half_extent / self.shadow_res as f32) as f64;
         let world = |v: Vec3| (v.x as f64, v.y as f64, v.z as f64);
         let (sx, sy, sz) = world(s);
         let (ux, uy, uz) = world(u);
@@ -1144,6 +1291,8 @@ impl Renderer {
 
     fn write_globals(&mut self) {
         let e = &self.environment;
+        let q = self.quality;
+        let res = self.shadow_res as f32;
         let view_proj = self.camera_view_proj();
         let g = GpuGlobals {
             view_proj,
@@ -1155,9 +1304,10 @@ impl Renderer {
             sky_horizon: e.sky_horizon.extend(0.0),
             ambient_sky: e.ambient_sky.extend(0.0),
             ambient_ground: e.ambient_ground.extend(0.0),
-            fog: e.fog_color.extend(e.fog_density),
-            params: Vec4::new(self.elapsed, e.exposure, 1.0 / SHADOW_RES as f32, if e.shadows { 1.0 } else { 0.0 }),
-            shadow: Vec4::new(2.0 * self.shadow_extent() / SHADOW_RES as f32, 0.015 / self.shadow_depth(), 0.0, e.shadow_fallback),
+            fog: e.fog_color.extend(if q.fog { e.fog_density } else { 0.0 }),
+            params: Vec4::new(self.elapsed, e.exposure * q.exposure, 1.0 / res, if e.shadows && q.shadows { 1.0 } else { 0.0 }),
+            shadow: Vec4::new(2.0 * self.shadow_extent() / res, 0.015 / self.shadow_depth(), 0.0, e.shadow_fallback),
+            debug: Vec4::new(q.view.code(), q.shadow_filter as f32, q.lod_near * q.draw_distance, q.lod_far * q.draw_distance),
             lights: [GpuLight::default(); MAX_LIGHTS],
         };
         let mut g = g;
@@ -1166,7 +1316,8 @@ impl Renderer {
         let mut lights: Vec<(f32, &Light)> = self.lights.iter().map(|l| (((l.position - cam).length() - l.radius).max(0.0), l)).collect();
         lights.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut n = 0;
-        for (_, l) in lights.into_iter().take(MAX_LIGHTS) {
+        let max_lights = if q.local_lights { q.max_lights as usize } else { 0 };
+        for (_, l) in lights.into_iter().take(max_lights.min(MAX_LIGHTS)) {
             let rel = l.position - cam;
             let (dir, ci, co, kind) = match l.spot {
                 Some((d, inner, outer)) => (d.normalize_or_zero(), inner.cos(), outer.cos(), 1.0),
@@ -1189,7 +1340,12 @@ impl Renderer {
         let cam = self.camera.position;
         let main_planes = frustum_planes(&self.camera_view_proj(), false);
         let light_planes = frustum_planes(&self.light_view_proj(), true);
-        let shadows = self.environment.shadows && self.environment.sun_dir.y > 0.02;
+        let shadows = self.environment.shadows && self.quality.shadows && self.environment.sun_dir.y > 0.02;
+        let range = self.quality.draw_distance;
+        // Far tier: a draw smaller than `min_pixels` (projected radius) is
+        // skipped, its shadow below twice that.
+        let px_per_rad = self.render_extent.height as f32 * 0.5 / (self.camera.fov_y * 0.5).tan();
+        let min_px = self.quality.min_pixels;
 
         let mut main: Vec<(u64, u32)> = Vec::with_capacity(self.draws.len());
         let mut shadow: Vec<(u64, u32)> = Vec::new();
@@ -1199,14 +1355,16 @@ impl Renderer {
             let scale = (0..3).map(|c| d.matrix.cols[c].xyz().length()).fold(0.0f32, f32::max);
             let radius = slot.radius * scale;
             let dist = rel.length();
-            if (d.params.max_distance > 0.0 && dist > d.params.max_distance) || dist < d.params.min_distance {
+            if (d.params.max_distance > 0.0 && dist > d.params.max_distance * range) || dist < d.params.min_distance * range {
                 continue;
             }
             let key = ((d.mesh.0 as u64) << 32) | d.material.0 as u64;
-            if sphere_visible(&main_planes, rel, radius) {
+            let px = radius / dist.max(1e-3) * px_per_rad;
+            if !d.params.shadow_only && px >= min_px && sphere_visible(&main_planes, rel, radius) {
                 main.push((key, i as u32));
             }
-            if shadows && d.params.cast_shadow && sphere_visible(&light_planes, rel, radius) {
+            let shadow_near = d.params.shadow_distance <= 0.0 || dist <= d.params.shadow_distance * range;
+            if shadows && d.params.cast_shadow && shadow_near && px >= min_px * 2.0 && sphere_visible(&light_planes, rel, radius) {
                 shadow.push((key, i as u32));
             }
         }
@@ -1313,7 +1471,7 @@ impl Renderer {
                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
             ),
         );
-        let extent = vk::Extent2D { width: SHADOW_RES, height: SHADOW_RES };
+        let extent = vk::Extent2D { width: self.shadow_res, height: self.shadow_res };
         let depth = vk::RenderingAttachmentInfo::default()
             .image_view(self.shadow_map.view)
             .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
@@ -1458,6 +1616,53 @@ impl Renderer {
         );
     }
 
+    /// Copies the presented image into the capture buffer (after the
+    /// composite pass; the image goes back to PRESENT_SRC).
+    fn record_capture(&mut self, cmd: vk::CommandBuffer, image: vk::Image, extent: vk::Extent2D) -> Result<()> {
+        let size = extent.width as u64 * extent.height as u64 * 4;
+        if self.capture_buf.as_ref().is_none_or(|b| b.size < size) {
+            if let Some(mut old) = self.capture_buf.take() {
+                self.gpu.wait_idle();
+                unsafe { old.destroy(&self.gpu) };
+            }
+            self.capture_buf = Some(Buffer::new(&self.gpu, size, vk::BufferUsageFlags::TRANSFER_DST, MemoryKind::Upload, "capture")?);
+        }
+        let buf = self.capture_buf.as_ref().unwrap().buffer;
+        let dev = self.gpu.device();
+        let range = subresource_range(vk::ImageAspectFlags::COLOR);
+        image_barrier(
+            dev,
+            cmd,
+            image,
+            range,
+            (vk::ImageLayout::PRESENT_SRC_KHR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+            (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+            (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ),
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+        unsafe { dev.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]) };
+        image_barrier(
+            dev,
+            cmd,
+            image,
+            range,
+            (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR),
+            (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ),
+            (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+        );
+        let bar = [vk::BufferMemoryBarrier2::default()
+            .buffer(buf)
+            .size(vk::WHOLE_SIZE)
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        unsafe { dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().buffer_memory_barriers(&bar)) };
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Setup helpers
     // ------------------------------------------------------------------
@@ -1515,8 +1720,9 @@ impl Renderer {
             shadow: create_graphics_pipeline(gpu, &GraphicsPipelineDesc {
                 name: "shadow",
                 vertex: s.shadow_vert,
+                fragment: Some(s.shadow_frag),
                 vertex_bindings: &vertex_binding,
-                vertex_attributes: &mesh_attrs[..1],
+                vertex_attributes: &[mesh_attrs[0], mesh_attrs[2]],
                 depth_format: DEPTH_FORMAT,
                 depth_test: true,
                 depth_write: true,
@@ -1622,6 +1828,9 @@ impl Drop for Renderer {
         let gpu = &self.gpu;
         let dev = gpu.device();
         unsafe {
+            if let Some(mut b) = self.capture_buf.take() {
+                b.destroy(gpu);
+            }
             for mut f in self.frames.drain(..) {
                 dev.destroy_fence(f.in_flight, None);
                 dev.destroy_semaphore(f.image_available, None);
@@ -1630,6 +1839,9 @@ impl Drop for Renderer {
             }
             for s in self.present_ready.drain(..) {
                 dev.destroy_semaphore(s, None);
+            }
+            if let Some(pool) = self.timer.take() {
+                dev.destroy_query_pool(pool, None);
             }
             if let Some(mut sc) = self.swapchain.take() {
                 sc.destroy(gpu);
@@ -1641,7 +1853,7 @@ impl Drop for Renderer {
                 b.destroy(gpu);
             }
             let s = &self.shaders;
-            for m in [s.mesh_vert, s.mesh_frag, s.shadow_vert, s.fullscreen_vert, s.sky_frag, s.composite_frag, s.ui_vert, s.ui_frag] {
+            for m in [s.mesh_vert, s.mesh_frag, s.shadow_vert, s.shadow_frag, s.fullscreen_vert, s.sky_frag, s.composite_frag, s.ui_vert, s.ui_frag] {
                 dev.destroy_shader_module(m, None);
             }
             dev.destroy_descriptor_pool(self.descriptor_pool, None);
@@ -1797,6 +2009,20 @@ fn fit_rect(src: vk::Extent2D, dst: vk::Extent2D) -> vk::Rect2D {
         offset: vk::Offset2D { x: ((dw - w) / 2) as i32, y: ((dh - h) / 2) as i32 },
         extent: vk::Extent2D { width: w as u32, height: h as u32 },
     }
+}
+
+/// A timestamp query pool for every frame in flight, if the queue can
+/// time (`timestampValidBits` > 0 and graphics timestamps supported).
+fn create_timer(gpu: &Gpu) -> Option<vk::QueryPool> {
+    if gpu.properties().limits.timestamp_compute_and_graphics == vk::FALSE {
+        return None;
+    }
+    let families = unsafe { gpu.instance().get_physical_device_queue_family_properties(gpu.physical_device()) };
+    if families.get(gpu.queue_family() as usize).is_none_or(|f| f.timestamp_valid_bits == 0) {
+        return None;
+    }
+    let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(FRAMES_IN_FLIGHT as u32 * 2);
+    unsafe { gpu.device().create_query_pool(&info, None) }.ok()
 }
 
 #[cfg(test)]

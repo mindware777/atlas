@@ -10,5 +10,6 @@ pub mod jpeg;
 pub mod json;
 pub mod model;
 pub mod png;
+pub mod simplify;
 
 pub use model::*;

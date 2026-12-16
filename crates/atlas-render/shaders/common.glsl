@@ -23,6 +23,8 @@ struct Globals {
     vec4 fog;              // rgb: color, w: density
     vec4 params;           // x: time, y: exposure, z: shadow texel size, w: shadows on
     vec4 shadow;           // x: shadow texel world size, y: depth bias, z: light count, w: fallback
+    vec4 debug;            // x: view (0 final, 1 albedo, 2 normals, 3 shadow, 4 lighting), y: shadow filter radius,
+                           // z: near tier (m), w: far tier (m); 0 = off
     Light lights[MAX_LIGHTS];
 };
 
@@ -37,13 +39,16 @@ struct Instance {
 struct Material {
     vec4 color;
     uint texture;          // 0xFFFFFFFF = none
-    uint flags;            // 1 = unlit
+    uint flags;            // MATERIAL_* bits
     uint normal;
     uint orm;
 };
 
 const uint NO_TEXTURE = 0xFFFFFFFFu;
 const uint MATERIAL_UNLIT = 1u;
+const uint MATERIAL_FIBER = 2u;
+const uint MATERIAL_SKIN = 4u;
+const float FIBER_CLIP = 0.32;
 
 layout(set = 0, binding = 0) uniform sampler2D textures[];
 layout(set = 0, binding = 1, std430) readonly buffer Materials { Material materials[]; };

@@ -75,6 +75,14 @@ impl Buffer {
         unsafe { std::ptr::copy_nonoverlapping(self.mapped.cast::<f32>(), out.as_mut_ptr(), out.len()) };
     }
 
+    /// Copies the first `out.len()` bytes of a mapped buffer.
+    /// # Safety
+    /// As [`Buffer::read_f32`]: GPU writes complete and visible.
+    pub unsafe fn read_bytes(&self, out: &mut [u8]) {
+        assert!(!self.mapped.is_null() && out.len() as u64 <= self.size);
+        unsafe { std::ptr::copy_nonoverlapping(self.mapped, out.as_mut_ptr(), out.len()) };
+    }
+
     /// # Safety
     /// The GPU must no longer use the buffer.
     pub unsafe fn destroy(&mut self, gpu: &Gpu) {

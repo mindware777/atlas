@@ -11,11 +11,11 @@
 //!
 //! ```text
 //! # comment
-//! @language = ko          # required header lines start with '@'
-//! @name = 한국어
+//! @language = en          # required header lines start with '@'
+//! @name = English
 //! @version = 3
-//! menu.start = 게임 시작
-//! line.greet = 안녕, {name}.   # {name} is filled by `trf`
+//! menu.start = Start Game
+//! line.greet = Hello, {name}.   # {name} is filled by `trf`
 //! long.text = first line\nsecond line
 //! ```
 //!

@@ -13,6 +13,8 @@ pub struct Swapchain {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub present_mode: vk::PresentModeKHR,
+    /// Images can be copied out (frame capture).
+    pub capturable: bool,
 }
 
 impl Swapchain {
@@ -36,9 +38,13 @@ impl Swapchain {
             return Ok(None);
         }
 
-        let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         if !caps.supported_usage_flags.contains(usage) {
             return Err(GpuError::Msg(format!("swapchain does not support usage {usage:?}")));
+        }
+        let capturable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        if capturable {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
         }
 
         let formats =
@@ -131,7 +137,7 @@ impl Swapchain {
             present_mode,
             images.len()
         );
-        Ok(Some(Self { handle, images, views, format: surface_format.format, extent, present_mode }))
+        Ok(Some(Self { handle, images, views, format: surface_format.format, extent, present_mode, capturable }))
     }
 
     /// # Safety

@@ -18,6 +18,9 @@ pub struct GpuGlobals {
     pub params: Vec4,
     /// x: world size of a shadow texel, y: depth bias, z: light count.
     pub shadow: Vec4,
+    /// x: debug view (see `DebugView`), y: shadow filter radius in texels,
+    /// z, w: near and far shading tiers (m, `Quality::lod_near`/`lod_far`).
+    pub debug: Vec4,
     pub lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -72,7 +75,7 @@ pub struct PushConstants {
 }
 
 const _: () = {
-    assert!(size_of::<GpuGlobals>() == 336 + MAX_LIGHTS * 64);
+    assert!(size_of::<GpuGlobals>() == 352 + MAX_LIGHTS * 64);
     assert!(size_of::<GpuInstance>() == 80);
     assert!(size_of::<GpuMaterial>() == 32);
     assert!(size_of::<UiVertex>() == 24);

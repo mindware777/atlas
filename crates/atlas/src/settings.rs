@@ -21,6 +21,12 @@ pub struct Settings {
     /// game's base need their pack in the user data directory (see
     /// `atlas::i18n`).
     pub language: String,
+    /// Sun shadow map size (512..=8192).
+    pub shadow_resolution: u32,
+    /// Shadow filter radius in texels (0 = hard .. 3 = 7x7).
+    pub shadow_filter: u32,
+    /// Multiplies draw and LOD distances.
+    pub draw_distance: f32,
 }
 
 impl Default for Settings {
@@ -33,6 +39,9 @@ impl Default for Settings {
             audio_device: "default".into(),
             master_volume: 1.0,
             language: "en".into(),
+            shadow_resolution: atlas_render::SHADOW_RESOLUTION,
+            shadow_filter: 1,
+            draw_distance: 1.0,
         }
     }
 }
@@ -59,6 +68,9 @@ impl Settings {
             audio_device: cfg.get_str("audio_device").map_or(d.audio_device.clone(), str::to_owned),
             master_volume: cfg.get("master_volume", "a number")?.unwrap_or(d.master_volume),
             language: cfg.get_str("language").map_or(d.language.clone(), str::to_owned),
+            shadow_resolution: cfg.get("shadow_resolution", "a pixel count")?.unwrap_or(d.shadow_resolution),
+            shadow_filter: cfg.get("shadow_filter", "0, 1, 2 or 3")?.unwrap_or(d.shadow_filter),
+            draw_distance: cfg.get("draw_distance", "a number")?.unwrap_or(d.draw_distance),
         };
         for key in cfg.keys() {
             if !KNOWN_KEYS.contains(&key) {
@@ -67,6 +79,9 @@ impl Settings {
         }
         if !(320..=16384).contains(&s.render_width) || !(200..=16384).contains(&s.render_height) {
             return Err(format!("render resolution {}x{} is out of range", s.render_width, s.render_height).into());
+        }
+        if !(512..=8192).contains(&s.shadow_resolution) {
+            return Err(format!("shadow_resolution {} is out of range (512..8192)", s.shadow_resolution).into());
         }
         Ok(s)
     }
@@ -83,7 +98,12 @@ impl Settings {
              audio_device = {}\n\
              master_volume = {}\n\
              # Text language. Others than the game's own need their pack (Options menu downloads it).\n\
-             language = {}\n",
+             language = {}\n\
+             # Sun shadow map size (512..8192) and filter (0 = hard .. 3 = softest).\n\
+             shadow_resolution = {}\n\
+             shadow_filter = {}\n\
+             # Multiplies draw and level-of-detail distances.\n\
+             draw_distance = {}\n",
             self.render_width,
             self.render_height,
             on(self.vsync),
@@ -91,6 +111,9 @@ impl Settings {
             self.audio_device,
             self.master_volume,
             self.language,
+            self.shadow_resolution,
+            self.shadow_filter,
+            self.draw_distance,
         )
     }
 
@@ -108,4 +131,4 @@ impl Settings {
     }
 }
 
-const KNOWN_KEYS: &[&str] = &["render_width", "render_height", "vsync", "gpu_validation", "audio_device", "master_volume", "language"];
+const KNOWN_KEYS: &[&str] = &["render_width", "render_height", "vsync", "gpu_validation", "audio_device", "master_volume", "language", "shadow_resolution", "shadow_filter", "draw_distance"];
