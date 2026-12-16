@@ -58,8 +58,8 @@ const MAX_TEXTURES: u32 = 1024;
 const MAX_MATERIALS: u32 = 4096;
 const MAX_INSTANCES: u64 = 262_144;
 const MAX_UI_VERTICES: u64 = 131072;
-const VERTEX_CAPACITY: u32 = 6_000_000;
-const INDEX_CAPACITY: u32 = 18_000_000;
+const VERTEX_CAPACITY: u32 = 10_000_000;
+const INDEX_CAPACITY: u32 = 30_000_000;
 const STAGING_BYTES: u64 = 32 << 20;
 
 mod shaders {
@@ -751,13 +751,18 @@ impl Renderer {
         if vertices.is_empty() || indices.is_empty() {
             return Err(GpuError::Msg("empty mesh".into()));
         }
-        let first_vertex = self
-            .vertex_alloc
-            .alloc(vertices.len() as u32)
-            .ok_or_else(|| GpuError::Msg(format!("vertex pool full ({} free)", self.vertex_alloc.free_total())))?;
-        let Some(first_index) = self.index_alloc.alloc(indices.len() as u32) else {
-            self.vertex_alloc.free(first_vertex, vertices.len() as u32);
-            return Err(GpuError::Msg(format!("index pool full ({} free)", self.index_alloc.free_total())));
+        let (first_vertex, first_index) = match self.alloc_geometry(vertices.len() as u32, indices.len() as u32) {
+            Some(r) => r,
+            // Meshes destroyed in the last few frames still hold their
+            // ranges (a frame in flight may read them). A scene change frees
+            // and loads a lot at once, so wait for the GPU, free them now,
+            // and try again.
+            None if !self.pending_mesh_frees.is_empty() => {
+                self.gpu.wait_idle();
+                self.free_pending_meshes(u64::MAX);
+                self.alloc_geometry(vertices.len() as u32, indices.len() as u32).ok_or_else(|| self.pool_full())?
+            }
+            None => return Err(self.pool_full()),
         };
         let vb = self.vertex_buffer.buffer;
         let ib = self.index_buffer.buffer;
@@ -807,6 +812,44 @@ impl Renderer {
         if let Some(Some(slot)) = self.meshes.get_mut(mesh.0 as usize) {
             slot.center = center;
             slot.radius = radius;
+        }
+    }
+
+    /// Vertex and index ranges for a new mesh, or `None` (nothing taken)
+    /// if either pool is out of room.
+    fn alloc_geometry(&mut self, vertices: u32, indices: u32) -> Option<(u32, u32)> {
+        let first_vertex = self.vertex_alloc.alloc(vertices)?;
+        match self.index_alloc.alloc(indices) {
+            Some(first_index) => Some((first_vertex, first_index)),
+            None => {
+                self.vertex_alloc.free(first_vertex, vertices);
+                None
+            }
+        }
+    }
+
+    fn pool_full(&self) -> GpuError {
+        GpuError::Msg(format!(
+            "geometry pool full ({} vertices, {} indices free)",
+            self.vertex_alloc.free_total(),
+            self.index_alloc.free_total()
+        ))
+    }
+
+    /// Releases destroyed meshes whose free frame is at or before `now`.
+    fn free_pending_meshes(&mut self, now: u64) {
+        let mut i = 0;
+        while i < self.pending_mesh_frees.len() {
+            if self.pending_mesh_frees[i].0 <= now {
+                let (_, id) = self.pending_mesh_frees.swap_remove(i);
+                if let Some(slot) = self.meshes[id.0 as usize].take() {
+                    self.vertex_alloc.free(slot.first_vertex, slot.vertex_count);
+                    self.index_alloc.free(slot.first_index, slot.index_count);
+                    self.free_mesh_ids.push(id.0);
+                }
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -933,20 +976,7 @@ impl Renderer {
         if self.pending_buffer_copies.is_empty() && self.pending_images.is_empty() {
             f.staging_used = 0;
         }
-        let now = self.frame_count;
-        let mut i = 0;
-        while i < self.pending_mesh_frees.len() {
-            if self.pending_mesh_frees[i].0 <= now {
-                let (_, id) = self.pending_mesh_frees.swap_remove(i);
-                if let Some(slot) = self.meshes[id.0 as usize].take() {
-                    self.vertex_alloc.free(slot.first_vertex, slot.vertex_count);
-                    self.index_alloc.free(slot.first_index, slot.index_count);
-                    self.free_mesh_ids.push(id.0);
-                }
-            } else {
-                i += 1;
-            }
-        }
+        self.free_pending_meshes(self.frame_count);
         self.draws.clear();
         self.lights.clear();
         self.ui.vertices.clear();

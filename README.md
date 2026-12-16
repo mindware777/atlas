@@ -1,5 +1,9 @@
 # atlas
 
+## Docs
+
+- [Rendering notes](docs/rendering.md): frame structure, shading, shadows, rendering by distance, capture.
+
 ## Assets
 
 Game assets are currently kept out of Git — they are not committed to this repository and are excluded via `.gitignore`.
